@@ -1,0 +1,10 @@
+Goggles3 UVC Player
+
+This project bundles the OpenMAX IL header files in include/ (OMX_*.h),
+Copyright (c) 2008 The Khronos Group Inc., used under the MIT-style Khronos
+license reproduced at the top of each header.
+
+The DJI runtime libraries the player links against and runs on top of
+(libOmxCore.so, libduml_hal.so, and the OMX.dji.iv_renderer component) are DJI
+proprietary and are NOT included here. They already exist on the goggles; pull
+your own copies to build against. See README.
