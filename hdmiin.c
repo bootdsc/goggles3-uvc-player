@@ -973,9 +973,14 @@ static const unsigned short jingle_pink[][2] = {
     { 0, 69 }, { 3996, 121 }, { 0, 18 }, { 4234, 121 }, { 0, 18 }, { 0, 69 }, { 5651, 121 },
     { 0, 18 }, { 5334, 121 }, { 0, 18 }, { 0, 69 }, { 3360, 121 }, { 0, 18 }, { 3560, 121 },
     { 0, 18 }, { 0, 69 }, { 5334, 121 }, { 0, 18 }, { 5035, 538 }, { 0, 18 } };
-// Tune 3, DUN: the classic dramatic sting, D#, C, then a long F#, in the same loud band; 3.4 s.
+// Tune 3, DUN: the classic dramatic sting: D#, C, then the drop to F#, trilled F#-G every
+// 55 ms (a plain held note sounds flat on a piezo); 2.2 s.
 static const unsigned short jingle_dun[][2] = {
-    { 4978, 380 }, { 0, 70 }, { 4186, 380 }, { 0, 70 }, { 2960, 2500 } };
+    { 4978, 380 }, { 0, 70 }, { 4186, 380 }, { 0, 70 }, { 2960, 55 }, { 3136, 55 }, { 2960,
+    55 }, { 3136, 55 }, { 2960, 55 }, { 3136, 55 }, { 2960, 55 }, { 3136, 55 }, { 2960, 55 },
+    { 3136, 55 }, { 2960, 55 }, { 3136, 55 }, { 2960, 55 }, { 3136, 55 }, { 2960, 55 }, { 3136,
+    55 }, { 2960, 55 }, { 3136, 55 }, { 2960, 55 }, { 3136, 55 }, { 2960, 55 }, { 3136, 55 },
+    { 2960, 55 }, { 3136, 35 } };
 static const struct { const unsigned short (*t)[2]; int n; } jingle_tunes[PIC_TUNES] = {
     { jingle_egg, (int)(sizeof jingle_egg / sizeof jingle_egg[0]) },
     { jingle_pink, (int)(sizeof jingle_pink / sizeof jingle_pink[0]) },

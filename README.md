@@ -227,7 +227,7 @@ full volume), chosen in the menu's last row:
 | AUTO (default) | CHIME on the first start after each boot, DUN on every start after that |
 | CHIME | a chiptune Easter egg, about 3.4 s |
 | PINK | the Pink Panther theme's opening phrase, about 3.5 s |
-| DUN | the classic dramatic sting: dun, dun, duuun, 3.4 s |
+| DUN | the classic dramatic sting: dun, dun, duuun (trilled), 2.2 s |
 | OFF | silence |
 
 AUTO keeps the Easter egg to once per boot: a marker in RAM (`/tmp/g3_tune_played`) remembers
