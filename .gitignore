@@ -5,3 +5,4 @@ __pycache__/
 *.pyc
 .goggles_ip
 build.env
+djilibs/
