@@ -4,10 +4,9 @@
 #
 #   sh hdmi.sh on | off | toggle | status | awake [MIN]
 #
-# HDMI input is a standing mode. "on" starts a supervisor that keeps it going until "off":
-# when the card leaves the bus (the goggles cut it when the screens sleep off your face, or
-# it is unplugged) the player ends, the stock UI and workmode 1 come back, and the supervisor
-# waits; when the card is back it restarts the player. Only "off" (or a PC on the port) ends it.
+# "on" (the triple-tap) starts a supervisor that runs the player. It is the only way in: when
+# the card leaves the bus (unplugged, or the screens sleep off your face) or is not there at
+# start, HDMI mode ends and the stock UI and workmode 1 come back. Nothing restarts by itself.
 # The player leaves with 7 when an eye's display timing changed: restarted at once, so the
 # picture matches the new timing. The splash plays on the first start of an "on" only.
 #
@@ -42,8 +41,6 @@ have_card() {
   return 1
 }
 
-# Both panels lit (awake). Asleep (face sensor) they read on:0 and the card drops off the bus.
-screens_on() { [ "$(grep -c 'out port: .*(on:1)' /proc/display/status 2>/dev/null)" -ge 1 ]; }
 disp_state() { grep -E "out mode|out port" /proc/display/status 2>/dev/null; }
 
 # Supervisor loop (runs detached as "sh hdmi.sh run").
@@ -51,7 +48,6 @@ do_run() {
   echo $$ > $SUPF
   HOSTTRY=0
   STARTS=0
-  NOCARD=0
   RC=0
   while [ -f $WANT ]; do
     if pc_attached; then echo "$(date '+%T') a PC is on the port: HDMI mode ended" >> $LOG; break; fi
@@ -63,19 +59,15 @@ do_run() {
     else
       HOSTTRY=0
     fi
+    # Only a triple-tap (or "on") starts the picture. No card within 10 s of the port going
+    # to host: HDMI mode ends. Nothing waits for a card to come back later.
     i=0
-    while [ -f $WANT ] && ! have_card && [ $i -lt 6 ]; do sleep 0.5; i=$((i + 1)); done
-    # No card while the screens are on, after the picture has run: it was unplugged. HDMI mode
-    # ends; plugging the card in again starts nothing until the next triple-tap.
-    # The screens light up a few seconds before the card is back after a wake: allow ~9 s.
-    if ! have_card && [ $STARTS -gt 0 ] && screens_on; then
-      NOCARD=$((NOCARD + 1))
-      if [ $NOCARD -ge 3 ]; then echo "$(date '+%T') card unplugged: HDMI mode ended" >> $LOG; break; fi
-    else
-      NOCARD=0
-    fi
-    have_card || continue
+    while [ -f $WANT ] && ! have_card && [ $i -lt 20 ]; do sleep 0.5; i=$((i + 1)); done
     [ -f $WANT ] || break
+    if ! have_card; then
+      [ $HOSTTRY -gt 0 ] && [ $HOSTTRY -le 3 ] && continue     # port only just switched: once more
+      echo "$(date '+%T') no capture card: HDMI mode ended" >> $LOG; break
+    fi
     if [ "$(cat $VCTL 2>/dev/null)" = "1" ]; then echo 0 > $VCTL; sleep 2; fi     # pass-through off first
     # The media server holds the left-eye video plane (vop0 plane 4) in workmode 1 (liveview).
     # In workmode 11 (DJI's wireless streaming mode) it is free. Switch; "off" switches back.
@@ -92,14 +84,14 @@ do_run() {
     echo "$(date '+%T') player ended, code $RC" >> $LOG
     # 7 = an eye's display timing changed: restart at once, UI still hidden.
     [ $RC = 7 ] && [ -f $WANT ] && continue
-    echo 0 > $HIDE
-    # 6 = the card left the bus (screens asleep, or unplugged): stock UI and workmode 1 while
-    # waiting, so the panels wake in their normal mode; workmode 11 again when the card is back.
-    if [ $RC = 6 ] && [ -f $R/wm_restore ]; then rm -f $R/wm_restore; $VSTCTL setwm 1 >/dev/null 2>&1; fi
-    # 0 = stopped by "off", 3 = card not there: keep the mode.
-    # Anything else is a real fault: stop, do not spin.
-    case $RC in 0|3|6) ;; *) echo "$(date '+%T') ERROR: player fault $RC, HDMI mode ended" >> $LOG; break ;; esac
-    sleep 1
+    # Anything else ends HDMI mode: 0 stopped by "off", 3 no card, 6 the card left the bus
+    # (unplugged, or the screens slept). It does not come back by itself: triple-tap again.
+    case $RC in
+      0) ;;
+      3|6) echo "$(date '+%T') card gone: HDMI mode ended" >> $LOG ;;
+      *) echo "$(date '+%T') ERROR: player fault $RC, HDMI mode ended" >> $LOG ;;
+    esac
+    break
   done
   rm -f $WANT $PIDF
   $BIN timing restore >> $LOG 2>&1     # the eyes' own timings back, even after a player crash
@@ -151,7 +143,7 @@ do_on() {
   sleep 2
   if alive $PIDF; then say "HDMI input on"
   elif have_card; then say "ERROR: the player does not stay up: $(grep ERROR $LOG | tail -1)"
-  else say "HDMI mode on, waiting for a capture card on the USB-C port"; fi
+  else say "no capture card on the USB-C port: HDMI mode not started"; fi
 }
 
 do_off() {
