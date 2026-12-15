@@ -90,6 +90,7 @@ do_run() {
     sleep 1
   done
   rm -f $WANT $PIDF
+  $BIN timing restore >> $LOG 2>&1     # the eyes' own timings back, even after a player crash
   echo 0 > $HIDE
   pc_attached || echo 0 > $T/otg_state
   if [ -f $R/wm_restore ]; then rm -f $R/wm_restore; $VSTCTL setwm 1 >/dev/null 2>&1; fi

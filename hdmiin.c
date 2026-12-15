@@ -941,7 +941,79 @@ static int bench(const char *path, int n) {
 
 // Display side of play and demo: per-eye sizes, renderers, picture settings, splash, joystick.
 static pthread_t g_th_keys, g_th_splash; static int g_keys, g_spl;
-static int display_start(int eye, int ow, int oh, int rfps, int splash, int range) {
+// ------------------------------------------------------------------ eye timing
+// Both eyes are switched to the input's own timing (720p in: 1280x720 on both; 1080p in:
+// 1920x1080 on both), as the camera view does, so both eyes get the same unscaled picture.
+// Side effect wanted: the UI planes (1920x1080, with the date/uptime readout) do not match a
+// 720p timing and the kernel does not show them. The original timings are kept in a RAM file
+// and put back by display_stop and by `hdmiin timing restore` (hdmi.sh, after any exit).
+// Timing record: { u32 res, u32 fmt, u32 bitdepth } (DisplaySink::getTimingIndex).
+#define RES_720P 1901u
+#define RES_1080P 2011u
+#define TIMING_ORIG "/tmp/hdmi/timing_orig"
+extern int duss_hal_device_open(const char *name, void *param, void **obj);
+extern int duss_hal_device_start(void *obj, void *param);
+extern int duss_hal_display_open(void *obj, void **disp, int idx);
+extern int duss_hal_display_close(void *obj, void **disp);
+extern int duss_hal_display_timing_get(void *disp, void *t);
+extern int duss_hal_display_timing_set(void *disp, void *t);
+static void *g_dispdev;
+static int timing_dev(void) {
+    static int inited;
+    if (!inited) { duss_hal_initialize(g_hal_table); inited = 1; }
+    if (g_dispdev) return 0;
+    void *dummy = NULL;
+    int r = duss_hal_device_open("/dev/dji_display", &dummy, &g_dispdev);
+    if (r) { printf("timing: display device open failed %d\n", r); g_dispdev = NULL; return -1; }
+    duss_hal_device_start(g_dispdev, NULL);                   // -1009 = already running: fine
+    return 0;
+}
+// Set display d to res; *old gets what it was. 0 = ok.
+static int timing_set(int d, uint32_t res, uint32_t *old) {
+    if (timing_dev()) return -1;
+    void *disp = NULL;
+    int r = duss_hal_display_open(g_dispdev, &disp, d);
+    if (r) { printf("timing: display %d open failed %d\n", d, r); return -1; }
+    uint32_t t[16]; memset(t, 0, sizeof t);
+    r = duss_hal_display_timing_get(disp, t);
+    if (!r) {
+        if (old) *old = t[0];
+        if (t[0] != res) { uint32_t s[3] = { res, t[1], t[2] }; r = duss_hal_display_timing_set(disp, s); }
+    }
+    duss_hal_display_close(g_dispdev, &disp);
+    return r;
+}
+static void timing_for_input(int w, int h) {
+    uint32_t res = (w <= 1280 && h <= 720) ? RES_720P : RES_1080P, old[2] = { 0, 0 };
+    int have = access(TIMING_ORIG, F_OK) == 0;              // a restart: the file holds the real originals
+    for (int d = 0; d < 2; d++) {
+        int r = timing_set(d, res, &old[d]);
+        printf("eye %d: timing %u -> %u%s\n", d, old[d], res, r ? " FAILED" : "");
+    }
+    if (!have && old[0] && old[1]) {
+        mkdir("/tmp/hdmi", 0755);
+        FILE *f = fopen(TIMING_ORIG ".tmp", "w");
+        if (f) { fprintf(f, "%u %u\n", old[0], old[1]); fclose(f); rename(TIMING_ORIG ".tmp", TIMING_ORIG); }
+    }
+}
+static int timing_restore(void) {
+    FILE *f = fopen(TIMING_ORIG, "r");
+    if (!f) return 0;
+    unsigned o[2] = { 0, 0 };
+    int n = fscanf(f, "%u %u", &o[0], &o[1]); fclose(f);
+    if (n != 2) { unlink(TIMING_ORIG); return 0; }
+    int rc = 0;
+    for (int d = 0; d < 2; d++) {
+        int r = timing_set(d, o[d], NULL);
+        printf("eye %d: timing back to %u%s\n", d, o[d], r ? " FAILED" : "");
+        rc |= r;
+    }
+    if (!rc) unlink(TIMING_ORIG);
+    return rc;
+}
+
+static int display_start(int eye, int ow, int oh, int rfps, int splash, int range, int iw, int ih) {
+    if (!ow) { timing_for_input(iw, ih); usleep(200 * 1000); }
     // Picture size per eye: forced by -o, else each eye's display timing (probe).
     int sz[2][2] = { { 1920, 1080 }, { 1280, 720 } };       // the UI timing: fallback
     if (ow) { sz[0][0] = sz[1][0] = ow; sz[0][1] = sz[1][1] = oh; }
@@ -988,9 +1060,10 @@ static int display_start(int eye, int ow, int oh, int rfps, int splash, int rang
     g_keys = pthread_create(&g_th_keys, NULL, keys_thread, NULL) == 0;
     return 0;
 }
-static void display_stop(void) {
+static void display_stop(int restore) {
     if (g_spl) pthread_join(g_th_splash, NULL);
     if (g_keys) pthread_join(g_th_keys, NULL);       // saves unsaved menu changes
+    if (restore) timing_restore();                  // not on exit 7: the restart sets it again
 }
 
 int main(int argc, char **argv) {
@@ -998,6 +1071,11 @@ int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: hdmiin list | grab N DIR [opts] | play [opts] | demo [SECONDS] [opts] | measure [N] [opts] | flip [N] [opts] | bench FILE.jpg [N] | clock\n"); return 2; }
     const char *cmd = argv[1];
     if (!strcmp(cmd, "bench")) return argc < 3 ? 2 : bench(argv[2], argc > 3 ? atoi(argv[3]) : 60);
+    if (!strcmp(cmd, "timing")) {                         // timing restore: put the eyes' original timings back
+        if (argc > 2 && !strcmp(argv[2], "restore")) return timing_restore() ? 5 : 0;
+        if (argc > 3) { uint32_t o; int r = timing_set(atoi(argv[2]), (uint32_t)atoi(argv[3]), &o); printf("eye %s: %u -> %s%s\n", argv[2], o, argv[3], r ? " FAILED" : ""); return r ? 5 : 0; }
+        return 2;
+    }
     if (!strcmp(cmd, "clock")) {                          // fork-free clock echo for PC offset sync: read a byte, print CLOCK_REALTIME ns
         setvbuf(stdout, NULL, _IONBF, 0); char c;
         while (read(0, &c, 1) == 1) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); printf("T%lld\n", (long long)t.tv_sec * 1000000000LL + t.tv_nsec); }
@@ -1030,10 +1108,10 @@ int main(int argc, char **argv) {
     struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = on_sig;     // no SA_RESTART: wake the loop
     sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
     if (!strcmp(cmd, "demo")) {
-        if (display_start(eye, ow, oh, 60, splash, range)) return 5;
+        if (display_start(eye, ow, oh, 60, splash, range, 1280, 720)) return 5;
         int rc = demo(demo_s, 60);
         g_stop = 1;
-        display_stop();
+        display_stop(rc != 7);
         printf("stopped (%s)\n", rc == 7 ? "display timing changed" : "done");
         fflush(stdout);
         _exit(rc);
@@ -1051,14 +1129,14 @@ int main(int argc, char **argv) {
     g_cur = 0;
 
     pthread_t th[4]; int started = 0;
-    if (!g_grab_dir && !g_measure && display_start(eye, ow, oh, (int)(1e7 / s.ival + 0.5), splash, range)) return 5;
+    if (!g_grab_dir && !g_measure && display_start(eye, ow, oh, (int)(1e7 / s.ival + 0.5), splash, range, w, h)) return 5;
     if (!g_grab_dir)                                    // play and measure both decode with workers
         for (; started < nthr; started++) pthread_create(&th[started], NULL, worker, NULL);
     int rc = capture(&u, &s, g_grab_dir != NULL || g_measure);
     g_stop = 1;
     pthread_mutex_lock(&g_mu); pthread_cond_broadcast(&g_cv_ready); pthread_cond_broadcast(&g_cv_turn); pthread_mutex_unlock(&g_mu);
     for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
-    display_stop();
+    display_stop(rc != 7 && !g_grab_dir && !g_measure);
     printf("stopped (%s): %lu frames in, %lu shown\n", rc == 6 ? "card unplugged" : rc == 7 ? "display timing changed" : rc ? "error" : "signal", st_frames, st_shown);
     fflush(stdout);
     _exit(rc);      // leaving the process releases the display plane; the renderer's own teardown can hang
