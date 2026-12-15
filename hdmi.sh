@@ -42,6 +42,8 @@ have_card() {
   return 1
 }
 
+# Both panels lit (awake). Asleep (face sensor) they read on:0 and the card drops off the bus.
+screens_on() { [ "$(grep -c 'out port: .*(on:1)' /proc/display/status 2>/dev/null)" -ge 1 ]; }
 disp_state() { grep -E "out mode|out port" /proc/display/status 2>/dev/null; }
 
 # Supervisor loop (runs detached as "sh hdmi.sh run").
@@ -49,6 +51,7 @@ do_run() {
   echo $$ > $SUPF
   HOSTTRY=0
   STARTS=0
+  NOCARD=0
   RC=0
   while [ -f $WANT ]; do
     if pc_attached; then echo "$(date '+%T') a PC is on the port: HDMI mode ended" >> $LOG; break; fi
@@ -62,6 +65,15 @@ do_run() {
     fi
     i=0
     while [ -f $WANT ] && ! have_card && [ $i -lt 6 ]; do sleep 0.5; i=$((i + 1)); done
+    # No card while the screens are on, after the picture has run: it was unplugged. HDMI mode
+    # ends; plugging the card in again starts nothing until the next triple-tap.
+    # The screens light up a few seconds before the card is back after a wake: allow ~9 s.
+    if ! have_card && [ $STARTS -gt 0 ] && screens_on; then
+      NOCARD=$((NOCARD + 1))
+      if [ $NOCARD -ge 3 ]; then echo "$(date '+%T') card unplugged: HDMI mode ended" >> $LOG; break; fi
+    else
+      NOCARD=0
+    fi
     have_card || continue
     [ -f $WANT ] || break
     if [ "$(cat $VCTL 2>/dev/null)" = "1" ]; then echo 0 > $VCTL; sleep 2; fi     # pass-through off first

@@ -958,9 +958,14 @@ extern int duss_hal_display_close(void *obj, void **disp);
 extern int duss_hal_display_timing_get(void *disp, void *t);
 extern int duss_hal_display_timing_set(void *disp, void *t);
 static void *g_dispdev;
+static int g_hal_inited, g_timing = 1;                // -T 0: leave the eyes' timings alone
+static int hal_init_once(void) {
+    static int r;
+    if (!g_hal_inited) { r = duss_hal_initialize(g_hal_table); g_hal_inited = 1; }
+    return r;
+}
 static int timing_dev(void) {
-    static int inited;
-    if (!inited) { duss_hal_initialize(g_hal_table); inited = 1; }
+    hal_init_once();
     if (g_dispdev) return 0;
     void *dummy = NULL;
     int r = duss_hal_device_open("/dev/dji_display", &dummy, &g_dispdev);
@@ -980,7 +985,8 @@ static int timing_set(int d, uint32_t res, uint32_t *old) {
         if (old) *old = t[0];
         if (t[0] != res) { uint32_t s[3] = { res, t[1], t[2] }; r = duss_hal_display_timing_set(disp, s); }
     }
-    duss_hal_display_close(g_dispdev, &disp);
+    // Not closed: closing a display instance may switch that eye's output off. The process
+    // exits soon after a restore, which releases it.
     return r;
 }
 static void timing_for_input(int w, int h) {
@@ -1016,7 +1022,14 @@ static int timing_restore(void) {
 }
 
 static int display_start(int eye, int ow, int oh, int rfps, int splash, int range, int iw, int ih) {
-    if (!ow) { timing_for_input(iw, ih); usleep(200 * 1000); }
+    // The timing switch runs in a child process of its own (as the stand-alone probe tool
+    // did): this process's HAL and renderers start exactly as they did before the switch.
+    if (!ow && g_timing) {
+        pid_t c = fork();
+        if (c == 0) { timing_for_input(iw, ih); fflush(stdout); _exit(0); }
+        if (c > 0) waitpid(c, NULL, 0);
+        usleep(200 * 1000);
+    }
     // Picture size per eye: forced by -o, else each eye's display timing (probe).
     int sz[2][2] = { { 1920, 1080 }, { 1280, 720 } };       // the UI timing: fallback
     if (ow) { sz[0][0] = sz[1][0] = ow; sz[0][1] = sz[1][1] = oh; }
@@ -1028,7 +1041,7 @@ static int display_start(int eye, int ow, int oh, int rfps, int splash, int rang
             else if (eye == 2 || eye == e) printf("eye %d: timing unknown, using %dx%d\n", e, sz[e][0], sz[e][1]);
         usleep(300 * 1000);                         // let the kernel finish releasing the probe's planes
     }
-    printf("duss_hal_initialize %d\n", duss_hal_initialize(g_hal_table));
+    printf("duss_hal_initialize %d\n", hal_init_once());
     OMX_ERRORTYPE e = OMX_Init();
     if (e) { printf("ERROR: OMX_Init 0x%x\n", (unsigned)e); return 5; }
     for (int i = 0; i < (eye == 2 ? 2 : 1); i++) {
@@ -1066,7 +1079,12 @@ static int display_start(int eye, int ow, int oh, int rfps, int splash, int rang
 static void display_stop(int restore) {
     if (g_spl) pthread_join(g_th_splash, NULL);
     if (g_keys) pthread_join(g_th_keys, NULL);       // saves unsaved menu changes
-    if (restore) timing_restore();                  // not on exit 7: the restart sets it again
+    if (restore && access(TIMING_ORIG, F_OK) == 0) {  // not on exit 7: the restart sets it again
+        fflush(stdout);
+        pid_t c = fork();                               // a clean process, like the tool that was tested
+        if (c == 0) { execl("/proc/self/exe", "hdmiin", "timing", "restore", (char *)NULL); _exit(127); }
+        if (c > 0) waitpid(c, NULL, 0);
+    }
 }
 
 int main(int argc, char **argv) {
@@ -1103,6 +1121,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(o, "-o")) { if (sscanf(v, "%dx%d", &ow, &oh) != 2 || ow < 64 || oh < 64 || ow > 3840 || oh > 2160 || (ow | oh) & 1) return 2; }
         else if (!strcmp(o, "-S")) splash = atoi(v) != 0;
         else if (!strcmp(o, "-R")) range = atoi(v) != 0;
+        else if (!strcmp(o, "-T")) g_timing = atoi(v) != 0;
     }
     if (eye < 0 || eye > 2) return 2;
     if (nthr < 1) nthr = 1; if (nthr > 4) nthr = 4;

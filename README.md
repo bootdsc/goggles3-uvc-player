@@ -25,9 +25,9 @@ raw usbfs, decodes the stream, and feeds DJI's video renderer from an ordinary p
 - A picture menu on the joystick: brightness, contrast, saturation, white balance
   (warm / neutral / cool).
 - A short start-up splash (built in, or your own: see [Splash](#splash)).
-- Survives sleep/unplug: when the card leaves the bus the stock UI returns and the player
-  waits; when it is back, the picture restarts. Only an explicit *off* (or a PC on the port)
-  ends the mode.
+- Survives sleep: when the screens sleep the card leaves the bus, the stock UI returns and the
+  player waits; on waking the picture restarts. Unplugging the card (screens on) ends HDMI
+  mode: plugging it in again starts nothing until the next triple-tap.
 - Decodes MJPEG in software (own baseline-JPEG decoder, no library), or converts YUY2.
 - All state and logs stay in RAM. The only write to flash is the picture settings file, and
   only when the menu closes after a change.
