@@ -39,6 +39,12 @@ raw usbfs, decodes the stream, and feeds DJI's video renderer from an ordinary p
   screen to show it is working. Triple-tap once and wait; a second triple-tap turns it off.
 - **Double-tap BACK**: the analog/live view (handled by the pass-through tool); ignored while
   the UVC player is on, so the two never fight over the video planes.
+- **Known limitation:** you cannot go straight from the UVC player to the pass-through
+  cameras, or from the camera view to the UVC player (it fails back to the home screen).
+  Go back to the home screen first, then open the other one. Fixes welcome.
+- **Known issue:** the goggles' own date/uptime readout shows over the picture in the left
+  eye. The camera view hides it by switching the left eye to 720p timing; doing the same
+  here is the planned fix.
 - **Joystick** (while the player runs): UP / DOWN opens the picture menu and moves between
   rows, LEFT / RIGHT changes the value. It closes after 4 s without a key.
 
