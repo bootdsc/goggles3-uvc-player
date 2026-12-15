@@ -160,8 +160,8 @@ player yet. Settings are read at start and saved when the menu closes after a ch
 
 ## Jingle
 
-A short tune on the goggles' piezo buzzer plays with the splash (PWM channel 1, 50 % duty,
-full volume). Your own tune: `/data/local/tmp/g3/hdmi/jingle.txt`, one `FREQ_HZ MS` pair
+A short chiptune Easter egg on the goggles' piezo buzzer plays with the splash (about 3.4 s,
+PWM channel 1, 50 % duty, full volume). Your own tune: `/data/local/tmp/g3/hdmi/jingle.txt`, one `FREQ_HZ MS` pair
 per line (`0 MS` is a rest, `#` starts a comment). An empty file is silence; `-J 0` turns it
 off.
 `tools/rtttl2jingle.py` makes that file from an RTTTL ringtone (`--up 2` moves a tune written
