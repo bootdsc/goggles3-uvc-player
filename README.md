@@ -42,6 +42,10 @@ raw usbfs, decodes the stream, and feeds DJI's video renderer from an ordinary p
 - **Known limitation:** you cannot go straight from the UVC player to the pass-through
   cameras, or from the camera view to the UVC player (it fails back to the home screen).
   Go back to the home screen first, then open the other one. Fixes welcome.
+- **Known issue, being fixed:** the two eyes do not get the same picture yet. DJI runs the
+  left eye at 1920x1080 100 Hz and the right at 1280x720 59 Hz, so a 720p input is upscaled
+  in software for the left eye only. The fix sets both eyes to the input's own timing
+  (720p in, 720p out on both; 1080p in, 1080p out on both), as the camera view does.
 - **Known issue:** the goggles' own date/uptime readout shows over the picture in the left
   eye. The camera view hides it by switching the left eye to 720p timing; doing the same
   here is the planned fix.
