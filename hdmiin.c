@@ -967,14 +967,20 @@ static const unsigned short jingle_egg[][2] = {
     { 0, 18 }, { 4234, 88 }, { 0, 18 }, { 3172, 88 }, { 0, 18 }, { 4752, 194 }, { 0, 18 },
     { 0, 106 }, { 4752, 194 }, { 0, 18 }, { 0, 106 }, { 4234, 194 }, { 0, 18 }, { 4234, 88 },
     { 0, 18 }, { 3996, 88 }, { 0, 18 }, { 3560, 194 }, { 0, 18 } };
-// Tune 2, PINK: the Pink Panther theme's opening phrase, same 1.35x, long rests shortened to
-// match tune 1's length. tools/rtttl2jingle.py --up 2 --ff 1.35 --gap-ms 18. About 3.5 s.
+// Tune 2, PINK: the Pink Panther theme's first phrase to its final E, same 1.35x, the held
+// A# and E trilled a whole step up every 55 ms. tools/rtttl2jingle.py --up 2 --ff 1.35
+// --gap-ms 18. About 4.6 s.
 static const unsigned short jingle_pink[][2] = {
     { 3360, 121 }, { 0, 18 }, { 3560, 121 }, { 0, 18 }, { 0, 417 }, { 3996, 121 }, { 0, 18 },
     { 4234, 121 }, { 0, 18 }, { 0, 417 }, { 3360, 121 }, { 0, 18 }, { 3560, 121 }, { 0, 18 },
     { 0, 69 }, { 3996, 121 }, { 0, 18 }, { 4234, 121 }, { 0, 18 }, { 0, 69 }, { 5651, 121 },
     { 0, 18 }, { 5334, 121 }, { 0, 18 }, { 0, 69 }, { 3360, 121 }, { 0, 18 }, { 3560, 121 },
-    { 0, 18 }, { 0, 69 }, { 5334, 121 }, { 0, 18 }, { 5035, 538 }, { 0, 18 } };
+    { 0, 18 }, { 0, 69 }, { 5334, 121 }, { 0, 18 }, { 5035, 55 }, { 5652, 55 }, { 5035, 55 },
+    { 5652, 55 }, { 5035, 55 }, { 5652, 55 }, { 5035, 55 }, { 5652, 55 }, { 5035, 55 },
+    { 5652, 43 }, { 0, 18 }, { 0, 278 }, { 4752, 51 }, { 0, 18 }, { 4234, 51 }, { 0, 18 },
+    { 3560, 51 }, { 0, 18 }, { 3172, 51 }, { 0, 18 }, { 3560, 55 }, { 3996, 55 }, { 3560, 55 },
+    { 3996, 55 }, { 3560, 55 }, { 3996, 55 }, { 3560, 55 }, { 3996, 55 }, { 3560, 55 },
+    { 3996, 43 }, { 0, 18 } };
 // Tune 3, DUN: the classic dramatic sting: D#, C, then the drop to F#, trilled F#-G every
 // 55 ms (a plain held note sounds flat on a piezo); 2.2 s.
 static const unsigned short jingle_dun[][2] = {
