@@ -30,7 +30,7 @@ void osd_menu(pic_img *p, const pic_set *s, int row);
 // Feed opening as a circle from the centre, f = 0 (closed) .. 1 (open).
 void osd_iris(pic_img *p, double f);
 // The built-in splash at time t seconds (0 .. SPLASH_S).
-#define SPLASH_S 1.5
+#define SPLASH_S 2.2       // long enough to read the title and the second line
 #define IRIS_S 0.35
 void osd_splash(pic_img *p, double t);
 

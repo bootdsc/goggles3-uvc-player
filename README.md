@@ -222,7 +222,7 @@ around octave 5 into the buzzer's loud band, about 2 to 4 kHz). `hdmiin jingle [
 
 ## Splash
 
-About 1.5 s at start: "CYBERDECK CAFE" in shimmering amber dots, a sparkle shooting across,
+About 2.2 s at start: "CYBERDECK CAFE" in shimmering amber dots, a sparkle shooting across,
 "HACK EVERYTHING" typed out underneath in bold slanted letters, the letters collapsing to the centre, where the feed opens as an iris. It plays on the first
 start of each `on`, not on the restarts after sleep. To use your own picture or animation:
 
