@@ -6,12 +6,15 @@
 #include <string.h>
 
 // ------------------------------------------------------------------ settings and colour tables
-void pic_defaults(pic_set *s) { memset(s, 0, sizeof *s); s->range = 1; }
+void pic_defaults(pic_set *s) { memset(s, 0, sizeof *s); s->range = 1; s->tune = 1; }
 
 static const char *const wb_names[3] = { "warm", "neutral", "cool" };
 const char *pic_wb_name(int wb) { return wb_names[(wb < -1 ? -1 : wb > 1 ? 1 : wb) + 1]; }
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+static const char *const tune_names[PIC_TUNES + 1] = { "OFF", "CHIME", "PINK", "PULSE" };
+const char *pic_tune_name(int t) { return tune_names[clampi(t, 0, PIC_TUNES)]; }
 
 int pic_load(pic_set *s, const char *path) {
     FILE *f = fopen(path, "r");
@@ -26,6 +29,7 @@ int pic_load(pic_set *s, const char *path) {
         else if (!strcmp(tok, "contrast")) s->contrast = clampi(atoi(eq), -PIC_STEPS, PIC_STEPS);
         else if (!strcmp(tok, "sat")) s->sat = clampi(atoi(eq), -PIC_STEPS, PIC_STEPS);
         else if (!strcmp(tok, "wb")) { for (int i = 0; i < 3; i++) if (!strcmp(eq, wb_names[i])) s->wb = i - 1; }
+        else if (!strcmp(tok, "tune")) s->tune = clampi(atoi(eq), 0, PIC_TUNES);
     }
     return 0;
 }
@@ -34,7 +38,7 @@ int pic_save(const pic_set *s, const char *path) {
     char tmp[256]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE *f = fopen(tmp, "w");
     if (!f) return -1;
-    fprintf(f, "bright=%d contrast=%d sat=%d wb=%s\n", s->bright, s->contrast, s->sat, pic_wb_name(s->wb));
+    fprintf(f, "bright=%d contrast=%d sat=%d wb=%s tune=%d\n", s->bright, s->contrast, s->sat, pic_wb_name(s->wb), s->tune);
     if (fclose(f)) return -1;
     return rename(tmp, path);
 }
@@ -102,6 +106,7 @@ void pic_menu_step(pic_set *s, int row, int dir) {
     else if (row == 1) s->contrast = clampi(s->contrast + dir, -PIC_STEPS, PIC_STEPS);
     else if (row == 2) s->sat = clampi(s->sat + dir, -PIC_STEPS, PIC_STEPS);
     else if (row == 3) s->wb = (s->wb + 1 + dir + 3) % 3 - 1;          // warm, neutral, cool, round
+    else if (row == MENU_TUNE_ROW) s->tune = (s->tune + dir + PIC_TUNES + 1) % (PIC_TUNES + 1);   // off, 1..N, round
 }
 
 // ------------------------------------------------------------------ drawing primitives
@@ -198,15 +203,16 @@ static void text(pic_img *p, double x, double y, double u, const char *t, int Y,
 
 // ------------------------------------------------------------------ menu
 void osd_menu(pic_img *p, const pic_set *s, int row) {
-    static const char *const names[MENU_ROWS] = { "BRIGHTNESS", "CONTRAST", "SATURATION", "WHITE BALANCE" };
+    static const char *const names[MENU_ROWS] = { "BRIGHTNESS", "CONTRAST", "SATURATION", "WHITE BALANCE", "BOOT TUNE" };
     const int cols = 25, lines = MENU_ROWS + 1;
     double u = p->w / 340.0, bw = cols * 6 * u, bh = (lines * 10 + 3) * u;
     double bx = (p->w - bw) / 2, by = p->h * 0.86 - bh;
     dim(p, rnd(bx), rnd(by), rnd(bx + bw), rnd(by + bh));
-    text(p, bx + 6 * u, by + 3 * u, u, "HDMI PICTURE", 173, 67, 173);       // amber title
+    text(p, bx + 6 * u, by + 3 * u, u, "HDMI SETTINGS", 173, 67, 173);      // amber title
     for (int r = 0; r < MENU_ROWS; r++) {
         char val[16], line[40];
         if (r == 3) snprintf(val, sizeof val, "%s", pic_wb_name(s->wb));
+        else if (r == MENU_TUNE_ROW) snprintf(val, sizeof val, "%s", pic_tune_name(s->tune));
         else {
             int v = r == 0 ? s->bright : r == 1 ? s->contrast : s->sat;
             snprintf(val, sizeof val, v ? "%+d" : "0", v);

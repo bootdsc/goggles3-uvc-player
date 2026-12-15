@@ -12,7 +12,8 @@
 
 #define PIC_STEPS 10            // brightness, contrast, saturation each run -PIC_STEPS..+PIC_STEPS
 
-typedef struct { int range, bright, contrast, sat, wb; } pic_set;   // wb: -1 warm, 0 neutral, 1 cool
+typedef struct { int range, bright, contrast, sat, wb, tune; } pic_set;   // wb: -1 warm, 0 neutral, 1 cool
+#define PIC_TUNES 3             // boot tune: 0 off, 1..PIC_TUNES (hdmiin.c holds the tunes)
 typedef struct { uint8_t y[256], u[256], v[256]; } pic_lut;
 typedef struct { uint8_t *y, *uv; int w, h, stride; } pic_img;     // NV12, both planes share stride
 
@@ -22,9 +23,11 @@ int pic_save(const pic_set *s, const char *path);    // write to path.tmp, then 
 void pic_build(const pic_set *s, pic_lut *l);
 void pic_apply(const pic_lut *l, uint8_t *y, uint8_t *uv, int w, int h, int stride);
 const char *pic_wb_name(int wb);
+const char *pic_tune_name(int tune);                 // "OFF", "CHIME", "PINK", "PULSE"
 
-// Menu rows: 0 brightness, 1 contrast, 2 saturation, 3 white balance.
-#define MENU_ROWS 4
+// Menu rows: 0 brightness, 1 contrast, 2 saturation, 3 white balance, 4 boot tune.
+#define MENU_ROWS 5
+#define MENU_TUNE_ROW 4
 void pic_menu_step(pic_set *s, int row, int dir);     // dir -1 / +1
 void osd_menu(pic_img *p, const pic_set *s, int row);
 // Feed opening as a circle from the centre, f = 0 (closed) .. 1 (open).

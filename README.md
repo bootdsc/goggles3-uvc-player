@@ -22,8 +22,8 @@ raw usbfs, decodes the stream, and feeds DJI's video renderer from an ordinary p
   `hdmi.sh on`), so it never takes over the screens when you do not want it.
 - Corrects the colour range: capture cards send full-range JPEG, the goggles' video plane
   expects BT.601 limited range, so an uncorrected picture is too contrasty and oversaturated.
-- A picture menu on the joystick: brightness, contrast, saturation, white balance
-  (warm / neutral / cool).
+- A settings menu on the joystick: brightness, contrast, saturation, white balance
+  (warm / neutral / cool), and the boot tune (OFF, CHIME, PINK, PULSE).
 - A short start-up splash (built in, or your own: see [Splash](#splash)).
 - Starts only from a triple-tap (or `hdmi.sh on`). If the card leaves the bus (unplugged, or the
   screens sleep when you take the goggles off) and is back within 5 seconds, the picture
@@ -156,7 +156,8 @@ The supervisor expects:
 /data/local/tmp/g3/hdmi/hdmiin      the player
 /data/local/tmp/g3/hdmi.sh          the on/off/toggle/status supervisor
 /data/local/tmp/g3/hdmi/opts        optional: one line of hdmiin options
-/data/local/tmp/g3/hdmi/picture     written by the menu: bright=N contrast=N sat=N wb=warm|neutral|cool
+/data/local/tmp/g3/hdmi/picture     written by the menu: bright=N contrast=N sat=N wb=warm|neutral|cool tune=N
+/data/local/tmp/g3/hdmi/tuneN.txt   optional: your own notes for boot tune N (1..3)
 /data/local/tmp/g3/hdmi/splash.bin  optional: your own splash (tools/make_splash.py)
 ```
 
@@ -199,7 +200,11 @@ Options: `-s WxH` (default 1280x720), `-r fps` (60), `-f mjpg|yuy2`, `-e 0|1|2` 
 Exit codes: 0 stopped, 2 usage, 3 no card, 4 format refused, 5 display failed, 6 card gone,
 7 display timing changed.
 
-## Picture menu
+## Settings menu
+
+UP / DOWN opens the menu (HDMI SETTINGS) and moves between rows, LEFT / RIGHT changes the
+value. It closes after 4 s without a key; settings are read at start and saved when the menu
+closes after a change.
 
 | Row | Range | One step |
 |---|---|---|
@@ -207,18 +212,29 @@ Exit codes: 0 stopped, 2 usage, 3 no card, 4 format refused, 5 display failed, 6
 | Contrast | -10 .. +10 | 4 % |
 | Saturation | -10 .. +10 | 5 % |
 | White balance | warm, neutral, cool | 6 chroma levels |
+| Boot tune | OFF, CHIME, PINK, PULSE | plays a preview when changed |
 
 Brightness here is the picture's own; the goggles' panel brightness is not reachable from the
-player yet. Settings are read at start and saved when the menu closes after a change.
+player yet.
 
-## Jingle
+## Boot tune
 
-A short chiptune Easter egg on the goggles' piezo buzzer plays with the splash (about 3.4 s,
-PWM channel 1, 50 % duty, full volume). Your own tune: `/data/local/tmp/g3/hdmi/jingle.txt`, one `FREQ_HZ MS` pair
-per line (`0 MS` is a rest, `#` starts a comment). An empty file is silence; `-J 0` turns it
-off.
-`tools/rtttl2jingle.py` makes that file from an RTTTL ringtone (`--up 2` moves a tune written
-around octave 5 into the buzzer's loud band, about 2 to 4 kHz). `hdmiin jingle [FILE]` plays it (or FILE) alone.
+A short chiptune on the goggles' piezo buzzer plays with the splash (PWM channel 1, 50 % duty,
+full volume), chosen in the menu's last row:
+
+| Tune | What |
+|---|---|
+| OFF | silence |
+| CHIME (default) | a chiptune Easter egg, about 3.4 s |
+| PINK | the Pink Panther theme's opening phrase, about 3.5 s |
+| PULSE | no built-in notes: write your own in `tune3.txt` |
+
+Any slot can be replaced by your own notes: `/data/local/tmp/g3/hdmi/tuneN.txt` (N = 1..3;
+`jingle.txt` also counts for tune 1), one `FREQ_HZ MS` pair per line (`0 MS` is a rest, `#`
+starts a comment). `tools/rtttl2jingle.py` makes that file from an RTTTL ringtone: `--up 2`
+moves a tune written around octave 5 into the buzzer's loud band (about 2 to 4 kHz), `--ff
+1.35` plays it fast-forwarded like the built-in ones. `hdmiin jingle [1|2|3|FILE]` plays a
+tune alone; `-J 0` turns the tune off whatever the menu says.
 
 ## Splash
 

@@ -598,6 +598,7 @@ static void save_picture(void) {
 // menu closes after 4 s without a key. Only omc_keys (the joystick directions) is grabbed:
 // gpio_keys carries BACK, which the button daemon needs for the triple-tap that ends HDMI.
 // The grab ends when the process exits.
+static void jingle_preview(int tune);                          // the boot tune row plays its choice
 static void *keys_thread(void *arg) {
     (void)arg;
     int fd = open_input("omc_keys");
@@ -605,6 +606,7 @@ static void *keys_thread(void *arg) {
     if (ioctl(fd, EVIOCGRAB, 1)) printf("note: joystick grab refused (%s): the hidden UI sees the keys too\n", strerror(errno));
     double last = 0; int dirty = 0;
     while (!g_stop) {
+        int preview = -1;
         struct pollfd pf = { fd, POLLIN, 0 };
         if (poll(&pf, 1, 200) > 0) {
             struct input_event ev[16];
@@ -620,11 +622,13 @@ static void *keys_thread(void *arg) {
                 } else if (g_menu_open) {
                     pic_menu_step(&g_set, g_menu_row, c == KEY_RIGHT ? 1 : -1);
                     pic_build(&g_set, &g_lut); g_lut_gen++; dirty = 1;
+                    if (g_menu_row == MENU_TUNE_ROW) preview = g_set.tune;
                 }
                 pthread_mutex_unlock(&g_pmu);
                 last = now_s();
             }
         }
+        if (preview > 0) jingle_preview(preview);
         if (g_menu_open && now_s() - last > 4.0) {
             pthread_mutex_lock(&g_pmu); g_menu_open = 0; pthread_mutex_unlock(&g_pmu);
             if (dirty) { save_picture(); dirty = 0; }
@@ -944,23 +948,39 @@ static pthread_t g_th_keys, g_th_splash; static int g_keys, g_spl;
 
 // ------------------------------------------------------------------ start-up jingle
 // The goggles' piezo buzzer is PWM channel 1 (/sys/class/pwm/pwmchip0/pwm1, the one DJI's
-// test_buzzer drives). 50 % duty is full volume. The tune: JINGLE_FILE if present, one
-// "FREQ_HZ MS" pair per line (FREQ 0 = a rest, # starts a comment), else the built-in one.
-// -J 0 turns it off; an empty JINGLE_FILE is silence.
+// test_buzzer drives). 50 % duty is full volume. The menu's BOOT TUNE row picks tune 1..3 or
+// OFF (saved with the picture settings) and plays a preview when changed. Tune N plays
+// /data/local/tmp/g3/hdmi/tuneN.txt if present (jingle.txt also counts for tune 1), else its
+// built-in notes: one "FREQ_HZ MS" pair per line (FREQ 0 = a rest, # starts a comment).
+// -J 0 turns the tune off whatever the menu says.
 #define BUZZ "/sys/class/pwm/pwmchip0/pwm1"
 #define JINGLE_FILE "/data/local/tmp/g3/hdmi/jingle.txt"
 #define JMAX 256
-// Built in: an 8-bit Easter egg, a few bars of a well-known tune at 1.35x (tempo and pitch),
+// Tune 1, CHIME (default): an 8-bit Easter egg, a few bars of a well-known tune at 1.35x (tempo and pitch),
 // made with tools/rtttl2jingle.py --up 2 --ff 1.35 --gap-ms 18. About 3.4 s.
-static const unsigned short jingle_builtin[][2] = {
+static const unsigned short jingle_egg[][2] = {
     { 3172, 88 }, { 0, 18 }, { 3560, 88 }, { 0, 18 }, { 4234, 88 }, { 0, 18 }, { 3172, 88 },
     { 0, 18 }, { 5334, 194 }, { 0, 18 }, { 0, 106 }, { 5334, 194 }, { 0, 18 }, { 0, 106 },
     { 4752, 405 }, { 0, 18 }, { 0, 212 }, { 3172, 88 }, { 0, 18 }, { 3560, 88 }, { 0, 18 },
     { 4234, 88 }, { 0, 18 }, { 3172, 88 }, { 0, 18 }, { 4752, 194 }, { 0, 18 }, { 0, 106 },
     { 4752, 194 }, { 0, 18 }, { 0, 106 }, { 4234, 194 }, { 0, 18 }, { 4234, 88 }, { 0, 18 },
     { 3996, 88 }, { 0, 18 }, { 3560, 194 }, { 0, 18 } };
+// Tune 2, PINK: the Pink Panther theme's opening phrase, same 1.35x, long rests shortened to
+// match tune 1's length. tools/rtttl2jingle.py --up 2 --ff 1.35 --gap-ms 18. About 3.5 s.
+static const unsigned short jingle_pink[][2] = {
+    { 3360, 121 }, { 0, 18 }, { 3560, 121 }, { 0, 18 }, { 0, 417 }, { 3996, 121 }, { 0, 18 },
+    { 4234, 121 }, { 0, 18 }, { 0, 417 }, { 3360, 121 }, { 0, 18 }, { 3560, 121 }, { 0, 18 },
+    { 0, 69 }, { 3996, 121 }, { 0, 18 }, { 4234, 121 }, { 0, 18 }, { 0, 69 }, { 5651, 121 },
+    { 0, 18 }, { 5334, 121 }, { 0, 18 }, { 0, 69 }, { 3360, 121 }, { 0, 18 }, { 3560, 121 },
+    { 0, 18 }, { 0, 69 }, { 5334, 121 }, { 0, 18 }, { 5035, 538 }, { 0, 18 } };
+// Tune 3, PULSE: no built-in notes. It plays /data/local/tmp/g3/hdmi/tune3.txt (write your own).
+static const struct { const unsigned short (*t)[2]; int n; } jingle_tunes[PIC_TUNES] = {
+    { jingle_egg, (int)(sizeof jingle_egg / sizeof jingle_egg[0]) },
+    { jingle_pink, (int)(sizeof jingle_pink / sizeof jingle_pink[0]) },
+    { NULL, 0 } };
 static int g_jingle = 1;
-static const char *g_jfile = JINGLE_FILE;                      // hdmiin jingle FILE: audition another
+static const char *g_jfile;                                    // hdmiin jingle FILE: audition another
+static int g_jbusy;                                            // a tune is playing (one at a time)
 static pthread_t g_th_jingle; static int g_jin;
 static int g_bz[3] = { -1, -1, -1 };                          // enable, period, duty_cycle
 static void buzz_w(int i, unsigned long v) {
@@ -985,10 +1005,14 @@ static void buzz(unsigned hz, double until) {
     double w = until - now_s();
     if (w > 0) usleep((useconds_t)(w * 1e6));
 }
+// arg: tune 1..PIC_TUNES, or 0 = the file g_jfile (hdmiin jingle FILE).
 static void *jingle_thread(void *arg) {
-    (void)arg;
+    int tune = (int)(intptr_t)arg;
+    if (__sync_lock_test_and_set(&g_jbusy, 1)) return NULL;       // another tune is playing
     static unsigned short t[JMAX][2]; int n = 0;
-    FILE *f = fopen(g_jfile, "r");
+    char tpath[64]; snprintf(tpath, sizeof tpath, "/data/local/tmp/g3/hdmi/tune%d.txt", tune);
+    FILE *f = tune == 0 ? fopen(g_jfile, "r") : fopen(tpath, "r");
+    if (!f && tune == 1) f = fopen(JINGLE_FILE, "r");
     if (f) {
         char line[128];
         while (n < JMAX && fgets(line, sizeof line, f)) {
@@ -997,16 +1021,23 @@ static void *jingle_thread(void *arg) {
             t[n][0] = (unsigned short)(hz > 20000 ? 0 : hz); t[n][1] = (unsigned short)ms; n++;
         }
         fclose(f);
-    } else {
-        n = (int)(sizeof jingle_builtin / sizeof jingle_builtin[0]);
-        memcpy(t, jingle_builtin, sizeof jingle_builtin);
+    } else if (tune >= 1 && tune <= PIC_TUNES && jingle_tunes[tune - 1].t) {
+        n = jingle_tunes[tune - 1].n;
+        memcpy(t, jingle_tunes[tune - 1].t, (size_t)n * sizeof t[0]);
     }
     if (access(BUZZ, F_OK) != 0) { FILE *e = fopen("/sys/class/pwm/pwmchip0/export", "w"); if (e) { fputs("1", e); fclose(e); } }
     buzz_open(); g_bz_per = 0;
     double at = now_s();
     for (int i = 0; i < n && !g_stop; i++) { at += t[i][1] / 1000.0; buzz(t[i][0], at); }
     buzz_w(0, 0); buzz_w(2, 0);
+    __sync_lock_release(&g_jbusy);
     return NULL;
+}
+// The menu's preview: the chosen tune, unless one is already playing.
+static void jingle_preview(int tune) {
+    if (tune < 1 || tune > PIC_TUNES || g_jbusy) return;
+    pthread_t th;
+    if (pthread_create(&th, NULL, jingle_thread, (void *)(intptr_t)tune) == 0) pthread_detach(th);
 }
 // ------------------------------------------------------------------ eye timing
 // Both eyes are switched to the input's own timing (720p in: 1280x720 on both; 1080p in:
@@ -1139,7 +1170,7 @@ static int display_start(int eye, int ow, int oh, int rfps, int splash, int rang
         }
         g_splash_t0 = now_s(); g_splash_end = g_splash_t0 + dur;
         g_spl = pthread_create(&g_th_splash, NULL, splash_thread, NULL) == 0;
-        if (g_jingle) g_jin = pthread_create(&g_th_jingle, NULL, jingle_thread, NULL) == 0;
+        if (g_jingle && g_set.tune) g_jin = pthread_create(&g_th_jingle, NULL, jingle_thread, (void *)(intptr_t)g_set.tune) == 0;
     }
     g_keys = pthread_create(&g_th_keys, NULL, keys_thread, NULL) == 0;
     return 0;
@@ -1147,6 +1178,7 @@ static int display_start(int eye, int ow, int oh, int rfps, int splash, int rang
 static void display_stop(int restore) {
     if (g_spl) pthread_join(g_th_splash, NULL);
     if (g_jin) pthread_join(g_th_jingle, NULL);
+    for (int i = 0; i < 100 && g_jbusy; i++) usleep(20000);      // a menu preview ends with g_stop
     if (g_keys) pthread_join(g_th_keys, NULL);       // saves unsaved menu changes
     if (restore && access(TIMING_ORIG, F_OK) == 0) {  // not on exit 7: the restart sets it again
         fflush(stdout);
@@ -1158,10 +1190,14 @@ static void display_stop(int restore) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc < 2) { fprintf(stderr, "usage: hdmiin list | grab N DIR [opts] | play [opts] | demo [SECONDS] [opts] | measure [N] [opts] | flip [N] [opts] | bench FILE.jpg [N] | jingle [FILE] | timing restore | clock\n"); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: hdmiin list | grab N DIR [opts] | play [opts] | demo [SECONDS] [opts] | measure [N] [opts] | flip [N] [opts] | bench FILE.jpg [N] | jingle [1|2|3|FILE] | timing restore | clock\n"); return 2; }
     const char *cmd = argv[1];
     if (!strcmp(cmd, "bench")) return argc < 3 ? 2 : bench(argv[2], argc > 3 ? atoi(argv[3]) : 60);
-    if (!strcmp(cmd, "jingle")) { if (argc > 2) g_jfile = argv[2]; jingle_thread(NULL); return 0; }   // play a tune alone
+    if (!strcmp(cmd, "jingle")) {                         // jingle [1|2|3|FILE]: play a tune alone
+        int k = argc > 2 ? atoi(argv[2]) : 1;
+        if (argc > 2 && (k < 1 || k > PIC_TUNES)) { g_jfile = argv[2]; k = 0; }
+        jingle_thread((void *)(intptr_t)k); return 0;
+    }
     if (!strcmp(cmd, "timing")) {                         // timing restore: put the eyes' original timings back
         if (argc > 2 && !strcmp(argv[2], "restore")) return timing_restore() ? 5 : 0;
         if (argc > 3) { uint32_t o; int r = timing_set(atoi(argv[2]), (uint32_t)atoi(argv[3]), &o); printf("eye %s: %u -> %s%s\n", argv[2], o, argv[3], r ? " FAILED" : ""); return r ? 5 : 0; }
