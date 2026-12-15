@@ -26,8 +26,9 @@ raw usbfs, decodes the stream, and feeds DJI's video renderer from an ordinary p
   (warm / neutral / cool).
 - A short start-up splash (built in, or your own: see [Splash](#splash)).
 - Starts only from a triple-tap (or `hdmi.sh on`). If the card leaves the bus (unplugged, or the
-  screens sleep when you take the goggles off), HDMI mode ends and the stock UI returns; it does
-  not come back by itself. Triple-tap again. To stop the screens sleeping, see `hdmi.sh awake`.
+  screens sleep when you take the goggles off) and is back within 5 seconds, the picture
+  restarts by itself (a short dropout or a loose plug). Gone longer, HDMI mode ends and the
+  stock UI returns; triple-tap again. To stop the screens sleeping, see `hdmi.sh awake`.
 - Decodes MJPEG in software (own baseline-JPEG decoder, no library), or converts YUY2.
 - All state and logs stay in RAM. The only write to flash is the picture settings file, and
   only when the menu closes after a change.

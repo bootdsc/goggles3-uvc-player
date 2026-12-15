@@ -6,7 +6,8 @@
 #
 # "on" (the triple-tap) starts a supervisor that runs the player. It is the only way in: when
 # the card leaves the bus (unplugged, or the screens sleep off your face) or is not there at
-# start, HDMI mode ends and the stock UI and workmode 1 come back. Nothing restarts by itself.
+# start, HDMI mode ends and the stock UI and workmode 1 come back, unless the card is back
+# within 5 s (a short dropout): then the player restarts. Nothing else restarts it.
 # The player leaves with 7 when an eye's display timing changed: restarted at once, so the
 # picture matches the new timing. The splash plays on the first start of an "on" only.
 #
@@ -84,8 +85,15 @@ do_run() {
     echo "$(date '+%T') player ended, code $RC" >> $LOG
     # 7 = an eye's display timing changed: restart at once, UI still hidden.
     [ $RC = 7 ] && [ -f $WANT ] && continue
-    # Anything else ends HDMI mode: 0 stopped by "off", 3 no card, 6 the card left the bus
-    # (unplugged, or the screens slept). It does not come back by itself: triple-tap again.
+    # 6 = the card left the bus. Back within 5 s (a wiggly plug, a short dropout): restart at
+    # once, UI still hidden, no splash. Longer than that: HDMI mode ends.
+    if [ $RC = 6 ] && [ -f $WANT ]; then
+      i=0
+      while [ -f $WANT ] && ! have_card && [ $i -lt 10 ]; do sleep 0.5; i=$((i + 1)); done
+      if [ -f $WANT ] && have_card; then echo "$(date '+%T') card back within 5 s: restarting" >> $LOG; continue; fi
+    fi
+    # Anything else ends HDMI mode: 0 stopped by "off", 3 no card, 6 the card gone for more
+    # than 5 s (unplugged, or the screens slept). It does not come back by itself: triple-tap.
     case $RC in
       0) ;;
       3|6) echo "$(date '+%T') card gone: HDMI mode ended" >> $LOG ;;
