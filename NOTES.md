@@ -190,7 +190,8 @@ the button daemon needs BACK for the triple-tap.
 | White balance | warm, neutral, cool | 6 chroma levels on U and V |
 
 - **Splash**: 1.5 s built in: "CYBERDECK CAFE" in amber dots with a white shimmer band, a
-  sparkle shooting across, the letters collapsing into a flare at the centre, then the feed
+  sparkle shooting across, "HACK EVERYTHING" typed out underneath in a bold slanted line font
+  (same amber, 0.3 to 0.75 s), the letters collapsing into a flare at the centre, then the feed
   opening as an iris from the centre (0.35 s). Plays on the first start of each `on` only.
   The owner's graphic replaces it: `tools/make_splash.py` (PNG / GIF to `splash.bin`), pushed
   to `/data/local/tmp/g3/hdmi/splash.bin`. Capped at 4 s. `-S 0` turns it off.

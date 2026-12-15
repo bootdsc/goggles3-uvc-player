@@ -271,17 +271,85 @@ static void star(pic_img *p, double x, double y, double rad, double inten) {
     glow(p, rnd(x) - core, rnd(y) - core, rnd(x) + core, rnd(y) + core, add);
 }
 
+// ------------------------------------------------------------------ stroke font (the splash's second line)
+// Bold slanted line letters, a deliberate contrast to the dot font. Each glyph is up to 3
+// polylines on a 4 x 6 grid (y down); a point with x < 0 ends a polyline. Only the letters
+// the splash uses.
+typedef struct { char c; float pt[14][2]; } sglyph;
+static const sglyph sfont[] = {
+    { 'H', { { 0, 0 }, { 0, 6 }, { -1, 0 }, { 4, 0 }, { 4, 6 }, { -1, 0 }, { 0, 3 }, { 4, 3 }, { -2, 0 } } },
+    { 'A', { { 0, 6 }, { 2, 0 }, { 4, 6 }, { -1, 0 }, { 0.83f, 3.5f }, { 3.17f, 3.5f }, { -2, 0 } } },
+    { 'C', { { 4, 0.6f }, { 3, 0 }, { 1, 0 }, { 0, 1 }, { 0, 5 }, { 1, 6 }, { 3, 6 }, { 4, 5.4f }, { -2, 0 } } },
+    { 'K', { { 0, 0 }, { 0, 6 }, { -1, 0 }, { 4, 0 }, { 0, 3.5f }, { -1, 0 }, { 1.2f, 2.45f }, { 4, 6 }, { -2, 0 } } },
+    { 'E', { { 4, 0 }, { 0, 0 }, { 0, 6 }, { 4, 6 }, { -1, 0 }, { 0, 3 }, { 3, 3 }, { -2, 0 } } },
+    { 'V', { { 0, 0 }, { 2, 6 }, { 4, 0 }, { -2, 0 } } },
+    { 'R', { { 0, 6 }, { 0, 0 }, { 3, 0 }, { 4, 1 }, { 4, 2 }, { 3, 3 }, { 0, 3 }, { -1, 0 }, { 2, 3 }, { 4, 6 }, { -2, 0 } } },
+    { 'Y', { { 0, 0 }, { 2, 3 }, { 4, 0 }, { -1, 0 }, { 2, 3 }, { 2, 6 }, { -2, 0 } } },
+    { 'T', { { 0, 0 }, { 4, 0 }, { -1, 0 }, { 2, 0 }, { 2, 6 }, { -2, 0 } } },
+    { 'I', { { 1, 0 }, { 3, 0 }, { -1, 0 }, { 2, 0 }, { 2, 6 }, { -1, 0 }, { 1, 6 }, { 3, 6 }, { -2, 0 } } },
+    { 'N', { { 0, 6 }, { 0, 0 }, { 4, 6 }, { 4, 0 }, { -2, 0 } } },
+    { 'G', { { 4, 1 }, { 3, 0 }, { 1, 0 }, { 0, 1 }, { 0, 5 }, { 1, 6 }, { 3, 6 }, { 4, 5 }, { 4, 3 }, { 2.5f, 3 }, { -2, 0 } } },
+};
+#define SADV 6.0      // grid units from one letter to the next
+#define SSPACE 4.0    // a space
+#define SSLANT 0.22   // italic: x shift per grid unit of height
+
+static double stroke_width(const char *t) {
+    double w = 0;
+    for (int i = 0; t[i]; i++) w += t[i] == ' ' ? SSPACE : SADV;
+    return w - (SADV - 4) + 6 * SSLANT;
+}
+
+// A line of thickness th from (x0,y0) to (x1,y1) with round ends, stamped as discs so thick
+// diagonals stay smooth.
+static void line(pic_img *p, double x0, double y0, double x1, double y1, double th, int Y, int U, int V) {
+    double dx = x1 - x0, dy = y1 - y0, len = sqrt(dx * dx + dy * dy), r = th / 2;
+    int n = (int)(len / (th * 0.2)) + 1;
+    for (int i = 0; i <= n; i++) {
+        double x = x0 + dx * i / n, y = y0 + dy * i / n;
+        for (int j = -(int)r; j <= (int)r; j++) {
+            double h = sqrt(r * r - (double)j * j);
+            fill(p, rnd(x - h), rnd(y) + j, rnd(x + h), rnd(y) + j + 1, Y, U, V);
+        }
+    }
+}
+
+// Text with its top left at (x, y), g pixels per grid unit; only the first nshow letters.
+static void stroke_text(pic_img *p, double x, double y, double g, const char *t, int nshow, int Y, int U, int V) {
+    double th = g > 2 ? g : 2;                                   // bold: a full grid unit
+    for (int i = 0; t[i] && i < nshow; i++) {
+        if (t[i] == ' ') { x += SSPACE * g; continue; }
+        const sglyph *s = NULL;
+        for (size_t k = 0; k < sizeof sfont / sizeof sfont[0]; k++) if (sfont[k].c == t[i]) s = &sfont[k];
+        if (s)
+            for (int k = 0; s->pt[k][0] > -2 && k + 1 < 14; k++) {
+                const float *a = s->pt[k], *b = s->pt[k + 1];
+                if (a[0] < 0 || b[0] < 0) continue;
+                line(p, x + (a[0] + (6 - a[1]) * SSLANT) * g, y + a[1] * g,
+                        x + (b[0] + (6 - b[1]) * SSLANT) * g, y + b[1] * g, th, Y, U, V);
+            }
+        x += SADV * g;
+    }
+}
+
 // "CYBERDECK CAFE" in amber dots, a white shimmer band running through it, a sparkle shooting
-// across, then the letters collapse into a flare at the centre, where the feed opens (osd_iris).
+// across, "HACK EVERYTHING" typed out underneath in bold slanted amber letters, then all of it
+// collapses into a flare at the centre, where the feed opens (osd_iris).
 void osd_splash(pic_img *p, double t) {
-    static const char *const msg = "CYBERDECK CAFE";
+    static const char *const msg = "CYBERDECK CAFE", *const sub = "HACK EVERYTHING";
     for (int j = 0; j < p->h; j++) memset(p->y + (size_t)j * p->stride, 16, (size_t)p->w);
     for (int j = 0; j < p->h / 2; j++) memset(p->uv + (size_t)j * p->stride, 128, (size_t)p->w);
-    double W = p->w, H = p->h, cx = W / 2, cy = H / 2;
+    double W = p->w, H = p->h, cx = W / 2, cy0 = H / 2;
     int n = (int)strlen(msg);
     double tw = n * 6 - 1, u = 0.72 * W / tw;
     double k = 1, a = t < 0.25 ? t / 0.25 : 1;
     if (t > SPLASH_S - 0.4) { double q = (t - (SPLASH_S - 0.4)) / 0.4; if (q > 1) q = 1; k = 1 - q * q; }
+    // Second line: typed out from 0.3 s to 0.75 s, centred under the title, collapsing with it.
+    double sw = stroke_width(sub), g = 0.40 * W / sw * k;
+    int ns = (int)strlen(sub), shown = t < 0.3 ? 0 : (int)((t - 0.3) / 0.45 * ns) + 1;
+    if (shown > 0 && k > 0.01)
+        stroke_text(p, cx - sw * g / 2, cy0 + 3.0 * u * k, g, sub, shown, 173, 67, 173);   // title amber
+    double cy = cy0 - 3.0 * u * k;                               // the title sits above centre
     double sweep = fmod(t / 0.6, 1.0) * (tw + 20) - 10;          // shimmer band, in font dots
     double dot = u * k * 0.86;                                   // small gaps: an LED-sign look
     for (int i = 0; i < n && k > 0.01; i++) {

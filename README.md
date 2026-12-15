@@ -149,7 +149,7 @@ player yet. Settings are read at start and saved when the menu closes after a ch
 ## Splash
 
 About 1.5 s at start: "CYBERDECK CAFE" in shimmering amber dots, a sparkle shooting across,
-the letters collapsing to the centre, where the feed opens as an iris. It plays on the first
+"HACK EVERYTHING" typed out underneath in bold slanted letters, the letters collapsing to the centre, where the feed opens as an iris. It plays on the first
 start of each `on`, not on the restarts after sleep. To use your own picture or animation:
 
 ```sh
