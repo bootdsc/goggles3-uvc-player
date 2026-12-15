@@ -1,2 +1,7 @@
 * text=auto eol=lf
 *.sh text eol=lf
+*.cmd text eol=crlf
+goggles/hdmi/hdmiin binary
+goggles/boot/g3btn binary
+goggles/vst/vstctl binary
+*.so binary

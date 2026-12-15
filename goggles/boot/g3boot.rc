@@ -1,0 +1,10 @@
+# G3 boot service: runs /data/local/tmp/g3/boot.sh once after boot (it runs boot.d/*.sh).
+service g3boot /system/bin/sh /data/local/tmp/g3/boot.sh
+    user root
+    group root
+    seclabel u:r:su:s0
+    disabled
+    oneshot
+
+on property:dji.glasses_service=1
+    start g3boot

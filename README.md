@@ -33,7 +33,7 @@ raw usbfs, decodes the stream, and feeds DJI's video renderer from an ordinary p
 - All state and logs stay in RAM. The only write to flash is the picture settings file, and
   only when the menu closes after a change.
 
-### Button control (with the companion button daemon)
+### Button control
 
 - **Triple-tap BACK**: toggle the UVC player on/off (exit to the stock background).
   **Starting takes about 15 seconds** before the splash and picture appear, with nothing on
@@ -93,9 +93,64 @@ sh build.sh      # produces ./hdmiin (aarch64, Android API 28) from hdmiin.c jpg
 
 The OpenMAX IL headers are bundled under `include/` (Khronos, MIT-style; see NOTICE).
 
-## Install and run
+## Install
 
-Push `hdmiin` and `hdmi.sh` to the goggles. The supervisor expects:
+Everything the player needs is in this repo, ready built; you do not need to build anything
+or install any other project.
+
+1. Goggles 3 on USB, with a root adb shell (`adb shell id -u` prints `0`).
+2. Windows: run **`INSTALL.cmd`**. Linux/macOS: the same steps by hand, below.
+3. Reboot the goggles once (the UI layer loads at boot).
+4. Plug in the capture card, triple-tap BACK, wait about 15 seconds.
+
+What it installs:
+
+| From `goggles/` | To | What it is |
+|---|---|---|
+| `hdmi/hdmiin` | `/data/local/tmp/g3/hdmi/hdmiin` | the player |
+| `../hdmi.sh` | `/data/local/tmp/g3/hdmi.sh` | on/off supervisor |
+| `boot/g3btn` | `/data/local/tmp/g3/g3btn` | button daemon: triple-tap BACK = player, double-tap = camera pass-through |
+| `boot/boot.sh`, `boot/boot.d/` | `/data/local/tmp/g3/` | boot service: starts the button daemon after every boot |
+| `boot/g3boot.rc` | `/system/etc/init/g3boot.rc` | the boot hook (by `install.sh`) |
+| `vst/vst_ui.so` | `/data/local/tmp/vst/vst_ui.so` | UI layer, preloaded into the DJI UI: hides its layers for the player, face-sensor hold, pass-through switch |
+| `vst/vstctl` | `/data/local/tmp/vst/vstctl` | media-server workmode switch (frees the left eye's video plane) |
+
+`install.sh` is the only step that writes to `/system`: it adds `g3boot.rc` and one
+`setenv LD_PRELOAD /data/local/tmp/vst/vst_ui.so` line to `/system/etc/init/dji_glasses.rc`,
+after saving the original to `/data/local/tmp/g3/backup/`. **Undo:** `adb shell sh
+/data/local/tmp/g3/rollback.sh`, then reboot. You change `/system` on your own goggles at
+your own risk.
+
+The same boot hook, button daemon and UI layer are used by the
+[Goggles 3 Video Passthrough APP](https://github.com/bootdsc/Goggles-3-Video-Passthrough-APP),
+at the same paths. The copies here are newer (triple-tap, `setwm`, the UI-layer hide), so if
+you use both, install that one first and this one last.
+
+Sources of everything ready built here: `hdmiin.c` (+ `build.sh`), `goggles/boot/g3btn.c`,
+`goggles/vst/vst_ui.c`, `goggles/vst/vstctl.c`.
+
+### Install by hand (Linux / macOS)
+
+Every file goes to a `.new` name first and is then renamed, so nothing running or loaded is
+written over:
+
+```sh
+put() { adb push "$1" "$2.new" && adb shell "mv $2.new $2"; }
+adb shell 'mkdir -p /data/local/tmp/vst /data/local/tmp/g3/boot.d /data/local/tmp/g3/hdmi'
+put goggles/vst/vst_ui.so /data/local/tmp/vst/vst_ui.so
+put goggles/vst/vstctl /data/local/tmp/vst/vstctl
+for f in g3btn boot.sh g3boot.rc install.sh rollback.sh; do put goggles/boot/$f /data/local/tmp/g3/$f; done
+for f in 10-defaults.sh 20-g3btn.sh; do put goggles/boot/boot.d/$f /data/local/tmp/g3/boot.d/$f; done
+put goggles/hdmi/hdmiin /data/local/tmp/g3/hdmi/hdmiin
+put hdmi.sh /data/local/tmp/g3/hdmi.sh
+adb shell 'chmod 755 /data/local/tmp/vst/vstctl /data/local/tmp/g3/g3btn /data/local/tmp/g3/*.sh /data/local/tmp/g3/boot.d/*.sh /data/local/tmp/g3/hdmi/hdmiin; chmod 644 /data/local/tmp/vst/vst_ui.so; sh /data/local/tmp/g3/install.sh'
+```
+
+Then reboot the goggles.
+
+## Run
+
+The supervisor expects:
 
 ```
 /data/local/tmp/g3/hdmi/hdmiin      the player
@@ -105,12 +160,8 @@ Push `hdmiin` and `hdmi.sh` to the goggles. The supervisor expects:
 /data/local/tmp/g3/hdmi/splash.bin  optional: your own splash (tools/make_splash.py)
 ```
 
-Always install over a copy, never on top of a running file:
-
-```sh
-adb push hdmiin /data/local/tmp/g3/hdmi/hdmiin.new
-adb shell 'mv /data/local/tmp/g3/hdmi/hdmiin.new /data/local/tmp/g3/hdmi/hdmiin && chmod 755 /data/local/tmp/g3/hdmi/hdmiin'
-```
+After a rebuild, replace the player the same way (`.new`, then `mv`), never on top of the
+running file.
 
 Control:
 
@@ -125,7 +176,7 @@ logs whether the display state afterwards matches the one before `on`.
 
 `awake` holds the face sensor off so the screens do not sleep (and the card does not drop off
 the bus) while the goggles are not worn. It is a RAM file (`/tmp/prox_hold`), so a reboot
-clears it; it needs the companion UI layer (`vst_ui.so`) from 2026-12-14 or later.
+clears it; it needs the UI layer (`vst_ui.so`) installed by `INSTALL.cmd`.
 
 ### The player directly
 
@@ -218,13 +269,8 @@ is busy as a host. They resolve the goggles' address from `G3_HOST`, or a one-li
 
 Built and verified only on a rooted Goggles 3 development-firmware unit. The UVC-over-usbfs
 capture and the MJPEG decoder are generic. The display path (`OMX.dji.iv_renderer`, the
-workmode swap, the UI-layer hide) is DJI-specific and depends on the rooted shell and the
-companion projects below. Consumer-firmware behaviour is untested.
-
-Companion projects (not included here) provide the full button/UI integration:
-`goggles-display` (renderer notes, gshd Wi-Fi shell, boot service) and
-`goggles-camera-passthrough` (UI-layer hide, `vstctl` workmode control). The player itself
-(`hdmiin play`) runs without them.
+workmode swap, the UI-layer hide) is DJI-specific and depends on the rooted shell.
+Consumer-firmware behaviour is untested.
 
 ## License
 

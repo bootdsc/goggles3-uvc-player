@@ -4,8 +4,9 @@ Goal (owner, 2026-12-11): plug a USB HDMI capture card into the goggles' USB-C p
 the HDMI picture on the panel through our own video path. Triple-tap BACK turns it on and
 off. Control over the Wi-Fi shell (gshd, port 5556) because the USB port is busy as a host.
 
-Related companion projects (not in this repo): goggles-display (renderer, gshd Wi-Fi shell,
-boot service) and goggles-camera-passthrough (vst_ui.so UI layers, vstctl workmode control).
+Everything needed on the goggles ships in this repo (`goggles/`, installed by INSTALL.cmd):
+boot hook and button daemon, the UI layer vst_ui.so, vstctl. They are the newest versions of
+the same pieces the Goggles 3 Video Passthrough APP repo uses, at the same paths.
 
 ## Status (2026-12-15 05:35): finished and published
 
