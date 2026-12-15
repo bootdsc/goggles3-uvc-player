@@ -195,7 +195,7 @@ the button daemon needs BACK for the triple-tap.
 | Contrast | -10 .. +10 | 4 % |
 | Saturation | -10 .. +10 | 5 % |
 | White balance | warm, neutral, cool | 6 chroma levels on U and V |
-| Boot tune | OFF, CHIME, PINK, PULSE | tuneN.txt replaces a slot; PULSE has no built-in notes |
+| Boot tune | AUTO (default), OFF, CHIME, PINK, DUN | AUTO: CHIME once per boot, then DUN; tuneN.txt replaces a slot |
 
 - **Splash**: 2.2 s built in: "CYBERDECK CAFE" in amber dots with a white shimmer band, a
   sparkle shooting across, "HACK EVERYTHING" typed out underneath in a bold slanted line font

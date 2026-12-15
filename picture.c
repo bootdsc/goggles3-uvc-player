@@ -6,15 +6,15 @@
 #include <string.h>
 
 // ------------------------------------------------------------------ settings and colour tables
-void pic_defaults(pic_set *s) { memset(s, 0, sizeof *s); s->range = 1; s->tune = 1; }
+void pic_defaults(pic_set *s) { memset(s, 0, sizeof *s); s->range = 1; s->tune = PIC_TUNE_AUTO; }
 
 static const char *const wb_names[3] = { "warm", "neutral", "cool" };
 const char *pic_wb_name(int wb) { return wb_names[(wb < -1 ? -1 : wb > 1 ? 1 : wb) + 1]; }
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-static const char *const tune_names[PIC_TUNES + 1] = { "OFF", "CHIME", "PINK", "PULSE" };
-const char *pic_tune_name(int t) { return tune_names[clampi(t, 0, PIC_TUNES)]; }
+static const char *const tune_names[PIC_TUNE_AUTO + 1] = { "OFF", "CHIME", "PINK", "DUN", "AUTO" };
+const char *pic_tune_name(int t) { return tune_names[clampi(t, 0, PIC_TUNE_AUTO)]; }
 
 int pic_load(pic_set *s, const char *path) {
     FILE *f = fopen(path, "r");
@@ -29,7 +29,7 @@ int pic_load(pic_set *s, const char *path) {
         else if (!strcmp(tok, "contrast")) s->contrast = clampi(atoi(eq), -PIC_STEPS, PIC_STEPS);
         else if (!strcmp(tok, "sat")) s->sat = clampi(atoi(eq), -PIC_STEPS, PIC_STEPS);
         else if (!strcmp(tok, "wb")) { for (int i = 0; i < 3; i++) if (!strcmp(eq, wb_names[i])) s->wb = i - 1; }
-        else if (!strcmp(tok, "tune")) s->tune = clampi(atoi(eq), 0, PIC_TUNES);
+        else if (!strcmp(tok, "tune")) s->tune = clampi(atoi(eq), 0, PIC_TUNE_AUTO);
     }
     return 0;
 }
@@ -106,7 +106,7 @@ void pic_menu_step(pic_set *s, int row, int dir) {
     else if (row == 1) s->contrast = clampi(s->contrast + dir, -PIC_STEPS, PIC_STEPS);
     else if (row == 2) s->sat = clampi(s->sat + dir, -PIC_STEPS, PIC_STEPS);
     else if (row == 3) s->wb = (s->wb + 1 + dir + 3) % 3 - 1;          // warm, neutral, cool, round
-    else if (row == MENU_TUNE_ROW) s->tune = (s->tune + dir + PIC_TUNES + 1) % (PIC_TUNES + 1);   // off, 1..N, round
+    else if (row == MENU_TUNE_ROW) s->tune = (s->tune + dir + PIC_TUNE_AUTO + 1) % (PIC_TUNE_AUTO + 1);   // off, 1..N, auto, round
 }
 
 // ------------------------------------------------------------------ drawing primitives

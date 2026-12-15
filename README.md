@@ -23,7 +23,7 @@ raw usbfs, decodes the stream, and feeds DJI's video renderer from an ordinary p
 - Corrects the colour range: capture cards send full-range JPEG, the goggles' video plane
   expects BT.601 limited range, so an uncorrected picture is too contrasty and oversaturated.
 - A settings menu on the joystick: brightness, contrast, saturation, white balance
-  (warm / neutral / cool), and the boot tune (OFF, CHIME, PINK, PULSE).
+  (warm / neutral / cool), and the boot tune (AUTO, OFF, CHIME, PINK, DUN).
 - A short start-up splash (built in, or your own: see [Splash](#splash)).
 - Starts only from a triple-tap (or `hdmi.sh on`). If the card leaves the bus (unplugged, or the
   screens sleep when you take the goggles off) and is back within 5 seconds, the picture
@@ -212,7 +212,7 @@ closes after a change.
 | Contrast | -10 .. +10 | 4 % |
 | Saturation | -10 .. +10 | 5 % |
 | White balance | warm, neutral, cool | 6 chroma levels |
-| Boot tune | OFF, CHIME, PINK, PULSE | plays a preview when changed |
+| Boot tune | OFF, CHIME, PINK, DUN, AUTO | plays a preview when changed |
 
 Brightness here is the picture's own; the goggles' panel brightness is not reachable from the
 player yet.
@@ -224,13 +224,17 @@ full volume), chosen in the menu's last row:
 
 | Tune | What |
 |---|---|
-| OFF | silence |
-| CHIME (default) | a chiptune Easter egg, about 3.4 s |
+| AUTO (default) | CHIME on the first start after each boot, DUN on every start after that |
+| CHIME | a chiptune Easter egg, about 3.4 s |
 | PINK | the Pink Panther theme's opening phrase, about 3.5 s |
-| PULSE | no built-in notes: write your own in `tune3.txt` |
+| DUN | the classic dramatic sting: dun, dun, duuun, 3.4 s |
+| OFF | silence |
+
+AUTO keeps the Easter egg to once per boot: a marker in RAM (`/tmp/g3_tune_played`) remembers
+it has played, and a reboot clears it. Picking a tune in the menu plays that one every time.
 
 Any slot can be replaced by your own notes: `/data/local/tmp/g3/hdmi/tuneN.txt` (N = 1..3;
-`jingle.txt` also counts for tune 1), one `FREQ_HZ MS` pair per line (`0 MS` is a rest, `#`
+`jingle.txt` also counts for tune 1; tune 1 CHIME, 2 PINK, 3 DUN), one `FREQ_HZ MS` pair per line (`0 MS` is a rest, `#`
 starts a comment). `tools/rtttl2jingle.py` makes that file from an RTTTL ringtone: `--up 2`
 moves a tune written around octave 5 into the buzzer's loud band (about 2 to 4 kHz), `--ff
 1.35` plays it fast-forwarded like the built-in ones. `hdmiin jingle [1|2|3|FILE]` plays a

@@ -973,11 +973,22 @@ static const unsigned short jingle_pink[][2] = {
     { 0, 69 }, { 3996, 121 }, { 0, 18 }, { 4234, 121 }, { 0, 18 }, { 0, 69 }, { 5651, 121 },
     { 0, 18 }, { 5334, 121 }, { 0, 18 }, { 0, 69 }, { 3360, 121 }, { 0, 18 }, { 3560, 121 },
     { 0, 18 }, { 0, 69 }, { 5334, 121 }, { 0, 18 }, { 5035, 538 }, { 0, 18 } };
-// Tune 3, PULSE: no built-in notes. It plays /data/local/tmp/g3/hdmi/tune3.txt (write your own).
+// Tune 3, DUN: the classic dramatic sting, D#, C, then a long F#, in the same loud band; 3.4 s.
+static const unsigned short jingle_dun[][2] = {
+    { 4978, 380 }, { 0, 70 }, { 4186, 380 }, { 0, 70 }, { 2960, 2500 } };
 static const struct { const unsigned short (*t)[2]; int n; } jingle_tunes[PIC_TUNES] = {
     { jingle_egg, (int)(sizeof jingle_egg / sizeof jingle_egg[0]) },
     { jingle_pink, (int)(sizeof jingle_pink / sizeof jingle_pink[0]) },
-    { NULL, 0 } };
+    { jingle_dun, (int)(sizeof jingle_dun / sizeof jingle_dun[0]) } };
+// AUTO: CHIME on the first start after a boot, DUN after that (the marker is in RAM, so a
+// reboot brings CHIME back once).
+#define TUNE_PLAYED "/tmp/g3_tune_played"
+static int boot_tune(int set) {
+    if (set != PIC_TUNE_AUTO) return set;
+    if (access(TUNE_PLAYED, F_OK) == 0) return 3;
+    FILE *f = fopen(TUNE_PLAYED, "w"); if (f) fclose(f);
+    return 1;
+}
 static int g_jingle = 1;
 static const char *g_jfile;                                    // hdmiin jingle FILE: audition another
 static int g_jbusy;                                            // a tune is playing (one at a time)
@@ -1170,7 +1181,9 @@ static int display_start(int eye, int ow, int oh, int rfps, int splash, int rang
         }
         g_splash_t0 = now_s(); g_splash_end = g_splash_t0 + dur;
         g_spl = pthread_create(&g_th_splash, NULL, splash_thread, NULL) == 0;
-        if (g_jingle && g_set.tune) g_jin = pthread_create(&g_th_jingle, NULL, jingle_thread, (void *)(intptr_t)g_set.tune) == 0;
+        int bt = g_jingle ? boot_tune(g_set.tune) : 0;
+        if (bt) { printf("boot tune: %s%s\n", pic_tune_name(bt), g_set.tune == PIC_TUNE_AUTO ? " (auto)" : "");
+                  g_jin = pthread_create(&g_th_jingle, NULL, jingle_thread, (void *)(intptr_t)bt) == 0; }
     }
     g_keys = pthread_create(&g_th_keys, NULL, keys_thread, NULL) == 0;
     return 0;
