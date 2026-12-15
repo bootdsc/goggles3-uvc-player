@@ -5,7 +5,8 @@
 jingle.txt is one "FREQ_HZ MS" pair per line (0 = rest). Each note is followed by a short
 gap so repeated notes stay separate. The goggles' piezo is loudest at about 2 to 4 kHz:
 --up 2 moves a tune written around octave 5 into that band. --max-s cuts the tune at a
-whole note after that many seconds. Push the result to /data/local/tmp/g3/hdmi/jingle.txt.
+whole note after that many seconds. --speed changes the tempo only; --ff fast-forwards
+(tempo and pitch together, like a faster tape). Push the result to /data/local/tmp/g3/hdmi/jingle.txt.
 """
 import argparse
 import re
@@ -47,17 +48,22 @@ def main():
     ap.add_argument("--up", type=int, default=0, help="octaves to move the tune up")
     ap.add_argument("--max-s", type=float, default=0, help="stop after this many seconds")
     ap.add_argument("--gap-ms", type=int, default=25, help="silence after each note")
+    ap.add_argument("--speed", type=float, default=1.0, help="tempo factor (1.2 = 20 %% faster)")
+    ap.add_argument("--ff", type=float, default=0, help="fast-forward factor: tempo AND pitch")
     a = ap.parse_args()
     t = 0.0
-    print(f"# from RTTTL, up {a.up} octave(s)")
+    tempo = a.ff or a.speed
+    pitch = a.ff or 1.0
+    print(f"# from RTTTL, up {a.up} octave(s), tempo x{tempo}, pitch x{pitch}")
     for note, ms in parse(a.rtttl):
+        ms /= tempo
         if a.max_s and t >= a.max_s * 1000:
             break
         if note is None:
             print(f"0 {round(ms)}")
         else:
             semi, octave = note
-            hz = 440.0 * 2 ** ((semi - 9) / 12 + (octave + a.up - 4))
+            hz = pitch * 440.0 * 2 ** ((semi - 9) / 12 + (octave + a.up - 4))
             on = max(10, round(ms) - a.gap_ms)
             print(f"{round(hz)} {on}")
             print(f"0 {round(ms) - on}")

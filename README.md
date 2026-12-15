@@ -165,7 +165,7 @@ full volume). Your own tune: `/data/local/tmp/g3/hdmi/jingle.txt`, one `FREQ_HZ 
 per line (`0 MS` is a rest, `#` starts a comment). An empty file is silence; `-J 0` turns it
 off.
 `tools/rtttl2jingle.py` makes that file from an RTTTL ringtone (`--up 2` moves a tune written
-around octave 5 into the buzzer's loud band, about 2 to 4 kHz). `hdmiin jingle` plays it alone.
+around octave 5 into the buzzer's loud band, about 2 to 4 kHz). `hdmiin jingle [FILE]` plays it (or FILE) alone.
 
 ## Splash
 

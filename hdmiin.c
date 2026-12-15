@@ -954,6 +954,7 @@ static const unsigned short jingle_builtin[][2] = {
     { 2093, 90 }, { 0, 20 }, { 2637, 90 }, { 0, 20 }, { 3136, 90 }, { 0, 20 },
     { 4186, 140 }, { 0, 60 }, { 3136, 90 }, { 4186, 320 } };
 static int g_jingle = 1;
+static const char *g_jfile = JINGLE_FILE;                      // hdmiin jingle FILE: audition another
 static pthread_t g_th_jingle; static int g_jin;
 static int g_bz[3] = { -1, -1, -1 };                          // enable, period, duty_cycle
 static void buzz_w(int i, unsigned long v) {
@@ -964,20 +965,24 @@ static void buzz_open(void) {
     static const char *f[3] = { BUZZ "/enable", BUZZ "/period", BUZZ "/duty_cycle" };
     for (int i = 0; i < 3; i++) if (g_bz[i] < 0) g_bz[i] = open(f[i], O_WRONLY);
 }
-// One note, held until `until` (CLOCK_MONOTONIC seconds): the tempo does not drift.
+// One note, held until `until` (CLOCK_MONOTONIC seconds): the tempo does not drift. The PWM
+// stays enabled for the whole tune (switching it off and on between notes clicks); a rest
+// is duty 0.
+static unsigned long g_bz_per;
 static void buzz(unsigned hz, double until) {
     if (hz >= 50 && hz <= 20000) {
         unsigned long per = 1000000000UL / hz;
-        buzz_w(0, 0); buzz_w(2, 0);                                 // duty must stay <= period
-        buzz_w(1, per); buzz_w(2, per / 2); buzz_w(0, 1);
-    } else buzz_w(0, 0);
+        if (per != g_bz_per) { buzz_w(2, 0); buzz_w(1, per); g_bz_per = per; }   // duty <= period
+        buzz_w(2, per / 2);
+        buzz_w(0, 1);
+    } else buzz_w(2, 0);
     double w = until - now_s();
     if (w > 0) usleep((useconds_t)(w * 1e6));
 }
 static void *jingle_thread(void *arg) {
     (void)arg;
     static unsigned short t[JMAX][2]; int n = 0;
-    FILE *f = fopen(JINGLE_FILE, "r");
+    FILE *f = fopen(g_jfile, "r");
     if (f) {
         char line[128];
         while (n < JMAX && fgets(line, sizeof line, f)) {
@@ -991,7 +996,7 @@ static void *jingle_thread(void *arg) {
         memcpy(t, jingle_builtin, sizeof jingle_builtin);
     }
     if (access(BUZZ, F_OK) != 0) { FILE *e = fopen("/sys/class/pwm/pwmchip0/export", "w"); if (e) { fputs("1", e); fclose(e); } }
-    buzz_open();
+    buzz_open(); g_bz_per = 0;
     double at = now_s();
     for (int i = 0; i < n && !g_stop; i++) { at += t[i][1] / 1000.0; buzz(t[i][0], at); }
     buzz_w(0, 0); buzz_w(2, 0);
@@ -1150,7 +1155,7 @@ int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: hdmiin list | grab N DIR [opts] | play [opts] | demo [SECONDS] [opts] | measure [N] [opts] | flip [N] [opts] | bench FILE.jpg [N] | clock\n"); return 2; }
     const char *cmd = argv[1];
     if (!strcmp(cmd, "bench")) return argc < 3 ? 2 : bench(argv[2], argc > 3 ? atoi(argv[3]) : 60);
-    if (!strcmp(cmd, "jingle")) { jingle_thread(NULL); return 0; }      // play the start-up tune alone
+    if (!strcmp(cmd, "jingle")) { if (argc > 2) g_jfile = argv[2]; jingle_thread(NULL); return 0; }   // play a tune alone
     if (!strcmp(cmd, "timing")) {                         // timing restore: put the eyes' original timings back
         if (argc > 2 && !strcmp(argv[2], "restore")) return timing_restore() ? 5 : 0;
         if (argc > 3) { uint32_t o; int r = timing_set(atoi(argv[2]), (uint32_t)atoi(argv[3]), &o); printf("eye %s: %u -> %s%s\n", argv[2], o, argv[3], r ? " FAILED" : ""); return r ? 5 : 0; }
