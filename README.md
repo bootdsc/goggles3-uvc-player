@@ -16,8 +16,10 @@ raw usbfs, decodes the stream, and feeds DJI's video renderer from an ordinary p
 
 ## What it does
 
-- Auto-detects a UVC device on the USB-C port and shows it full-screen in both eyes, each eye
-  at its own display timing (left 1920x1080, right 1280x720 on the Goggles 3).
+- Once started, finds the UVC device on the USB-C port and shows it full-screen in both eyes,
+  each eye at its own display timing (left 1920x1080, right 1280x720 on the Goggles 3).
+- Nothing starts on its own when a card is plugged in: you start it (triple-tap BACK, or
+  `hdmi.sh on`), so it never takes over the screens when you do not want it.
 - Corrects the colour range: capture cards send full-range JPEG, the goggles' video plane
   expects BT.601 limited range, so an uncorrected picture is too contrasty and oversaturated.
 - A picture menu on the joystick: brightness, contrast, saturation, white balance
@@ -33,6 +35,8 @@ raw usbfs, decodes the stream, and feeds DJI's video renderer from an ordinary p
 ### Button control (with the companion button daemon)
 
 - **Triple-tap BACK**: toggle the UVC player on/off (exit to the stock background).
+  **Starting takes about 15 seconds** before the splash and picture appear, with nothing on
+  screen to show it is working. Triple-tap once and wait; a second triple-tap turns it off.
 - **Double-tap BACK**: the analog/live view (handled by the pass-through tool); ignored while
   the UVC player is on, so the two never fight over the video planes.
 - **Joystick** (while the player runs): UP / DOWN opens the picture menu and moves between
