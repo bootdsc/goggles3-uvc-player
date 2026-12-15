@@ -957,14 +957,16 @@ static pthread_t g_th_keys, g_th_splash; static int g_keys, g_spl;
 #define JINGLE_FILE "/data/local/tmp/g3/hdmi/jingle.txt"
 #define JMAX 256
 // Tune 1, CHIME (default): an 8-bit Easter egg, a few bars of a well-known tune at 1.35x (tempo and pitch),
-// made with tools/rtttl2jingle.py --up 2 --ff 1.35 --gap-ms 18. About 3.4 s.
+// made with tools/rtttl2jingle.py --up 2 --ff 1.35 --gap-ms 18, the held A trilled A-B every
+// 55 ms. About 3.4 s.
 static const unsigned short jingle_egg[][2] = {
     { 3172, 88 }, { 0, 18 }, { 3560, 88 }, { 0, 18 }, { 4234, 88 }, { 0, 18 }, { 3172, 88 },
     { 0, 18 }, { 5334, 194 }, { 0, 18 }, { 0, 106 }, { 5334, 194 }, { 0, 18 }, { 0, 106 },
-    { 4752, 405 }, { 0, 18 }, { 0, 212 }, { 3172, 88 }, { 0, 18 }, { 3560, 88 }, { 0, 18 },
-    { 4234, 88 }, { 0, 18 }, { 3172, 88 }, { 0, 18 }, { 4752, 194 }, { 0, 18 }, { 0, 106 },
-    { 4752, 194 }, { 0, 18 }, { 0, 106 }, { 4234, 194 }, { 0, 18 }, { 4234, 88 }, { 0, 18 },
-    { 3996, 88 }, { 0, 18 }, { 3560, 194 }, { 0, 18 } };
+    { 4752, 55 }, { 5334, 55 }, { 4752, 55 }, { 5334, 55 }, { 4752, 55 }, { 5334, 55 },
+    { 4752, 55 }, { 5334, 20 }, { 0, 18 }, { 0, 212 }, { 3172, 88 }, { 0, 18 }, { 3560, 88 },
+    { 0, 18 }, { 4234, 88 }, { 0, 18 }, { 3172, 88 }, { 0, 18 }, { 4752, 194 }, { 0, 18 },
+    { 0, 106 }, { 4752, 194 }, { 0, 18 }, { 0, 106 }, { 4234, 194 }, { 0, 18 }, { 4234, 88 },
+    { 0, 18 }, { 3996, 88 }, { 0, 18 }, { 3560, 194 }, { 0, 18 } };
 // Tune 2, PINK: the Pink Panther theme's opening phrase, same 1.35x, long rests shortened to
 // match tune 1's length. tools/rtttl2jingle.py --up 2 --ff 1.35 --gap-ms 18. About 3.5 s.
 static const unsigned short jingle_pink[][2] = {
