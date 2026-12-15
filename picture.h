@@ -14,7 +14,7 @@
 
 typedef struct { int range, bright, contrast, sat, wb, tune; } pic_set;   // wb: -1 warm, 0 neutral, 1 cool
 #define PIC_TUNES 3             // boot tune: 0 off, 1..PIC_TUNES (hdmiin.c holds the tunes),
-#define PIC_TUNE_AUTO 4         // or AUTO (default): tune 1 on the first start after a boot, then tune 3
+#define PIC_TUNE_AUTO 4         // or AUTO (default): tune 1 on the first start after a boot, then tune 3 (WOO)
 typedef struct { uint8_t y[256], u[256], v[256]; } pic_lut;
 typedef struct { uint8_t *y, *uv; int w, h, stride; } pic_img;     // NV12, both planes share stride
 
@@ -24,7 +24,7 @@ int pic_save(const pic_set *s, const char *path);    // write to path.tmp, then 
 void pic_build(const pic_set *s, pic_lut *l);
 void pic_apply(const pic_lut *l, uint8_t *y, uint8_t *uv, int w, int h, int stride);
 const char *pic_wb_name(int wb);
-const char *pic_tune_name(int tune);                 // "OFF", "CHIME", "PINK", "DUN", "AUTO"
+const char *pic_tune_name(int tune);                 // "OFF", "CHIME", "PINK", "WOO", "AUTO"
 
 // Menu rows: 0 brightness, 1 contrast, 2 saturation, 3 white balance, 4 boot tune.
 #define MENU_ROWS 5

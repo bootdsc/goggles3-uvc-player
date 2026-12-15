@@ -13,7 +13,7 @@ const char *pic_wb_name(int wb) { return wb_names[(wb < -1 ? -1 : wb > 1 ? 1 : w
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-static const char *const tune_names[PIC_TUNE_AUTO + 1] = { "OFF", "CHIME", "PINK", "DUN", "AUTO" };
+static const char *const tune_names[PIC_TUNE_AUTO + 1] = { "OFF", "CHIME", "PINK", "WOO", "AUTO" };
 const char *pic_tune_name(int t) { return tune_names[clampi(t, 0, PIC_TUNE_AUTO)]; }
 
 int pic_load(pic_set *s, const char *path) {

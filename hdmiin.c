@@ -34,6 +34,8 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <math.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -947,12 +949,18 @@ static int bench(const char *path, int n) {
 static pthread_t g_th_keys, g_th_splash; static int g_keys, g_spl;
 
 // ------------------------------------------------------------------ start-up jingle
-// The goggles' piezo buzzer is PWM channel 1 (/sys/class/pwm/pwmchip0/pwm1, the one DJI's
-// test_buzzer drives). 50 % duty is full volume. The menu's BOOT TUNE row picks tune 1..3 or
-// OFF (saved with the picture settings) and plays a preview when changed. Tune N plays
-// /data/local/tmp/g3/hdmi/tuneN.txt if present (jingle.txt also counts for tune 1), else its
-// built-in notes: one "FREQ_HZ MS" pair per line (FREQ 0 = a rest, # starts a comment).
-// -J 0 turns the tune off whatever the menu says.
+// A 1-bit chiptune player for the goggles' piezo buzzer, PWM channel 1
+// (/sys/class/pwm/pwmchip0/pwm1, the one DJI's test_buzzer drives). The way 1980s home
+// computers and PC speakers made music: each tune is two square-wave voices (the note and an
+// octave below) mixed down to one bit, so the buzzer is fully on only while both voices are
+// high. The PWM runs a 50 kHz carrier at duty 0 or 100 %, switched 16000 times a second; the
+// player thread sleeps until each switch at real-time priority, so it stays on time without
+// keeping a core busy. Two voices on one bit give a fuller, louder sound than a plain tone.
+//
+// The menu's BOOT TUNE row picks tune 1..3, AUTO or OFF (saved with the picture settings) and
+// plays a preview when changed. Tune N plays /data/local/tmp/g3/hdmi/tuneN.txt if present
+// (jingle.txt also counts for tune 1), else its built-in notes: one "FREQ_HZ MS" pair per
+// line (FREQ 0 = a rest, # starts a comment). -J 0 turns the tune off whatever the menu says.
 #define BUZZ "/sys/class/pwm/pwmchip0/pwm1"
 #define JINGLE_FILE "/data/local/tmp/g3/hdmi/jingle.txt"
 #define JMAX 256
@@ -981,19 +989,26 @@ static const unsigned short jingle_pink[][2] = {
     { 3560, 51 }, { 0, 18 }, { 3172, 51 }, { 0, 18 }, { 3560, 55 }, { 3996, 55 }, { 3560, 55 },
     { 3996, 55 }, { 3560, 55 }, { 3996, 55 }, { 3560, 55 }, { 3996, 55 }, { 3560, 55 },
     { 3996, 43 }, { 0, 18 } };
-// Tune 3, DUN: the classic dramatic sting: D#, C, then the drop to F#, trilled F#-G every
-// 55 ms (a plain held note sounds flat on a piezo); 2.2 s.
-static const unsigned short jingle_dun[][2] = {
-    { 4978, 380 }, { 0, 70 }, { 4186, 380 }, { 0, 70 }, { 2960, 55 }, { 3136, 55 }, { 2960,
-    55 }, { 3136, 55 }, { 2960, 55 }, { 3136, 55 }, { 2960, 55 }, { 3136, 55 }, { 2960, 55 },
-    { 3136, 55 }, { 2960, 55 }, { 3136, 55 }, { 2960, 55 }, { 3136, 55 }, { 2960, 55 }, { 3136,
-    55 }, { 2960, 55 }, { 3136, 55 }, { 2960, 55 }, { 3136, 55 }, { 2960, 55 }, { 3136, 55 },
-    { 2960, 55 }, { 3136, 35 } };
-static const struct { const unsigned short (*t)[2]; int n; } jingle_tunes[PIC_TUNES] = {
-    { jingle_egg, (int)(sizeof jingle_egg / sizeof jingle_egg[0]) },
-    { jingle_pink, (int)(sizeof jingle_pink / sizeof jingle_pink[0]) },
-    { jingle_dun, (int)(sizeof jingle_dun / sizeof jingle_dun[0]) } };
-// AUTO: CHIME on the first start after a boot, DUN after that (the marker is in RAM, so a
+// Tune 3, WOO: a short "uwu" voice glide, measured from a sound effect clip ("ooh" sliding
+// down, then the jump up into "woo") and played 25 % faster, three times back to back. Points
+// are { time in 0.1 ms, voice pitch Hz }; the buzzer plays the pitch x6 and x3. Pitch 0 ends a
+// glide (the previous pitch holds up to that point).
+static const unsigned short jingle_woo[][2] = {
+    { 0, 380 }, { 75, 380 }, { 150, 380 }, { 224, 380 }, { 299, 387 }, { 374, 380 }, { 449, 380 },
+    { 524, 380 }, { 599, 374 }, { 673, 374 }, { 748, 374 }, { 823, 368 }, { 898, 368 },
+    { 973, 368 }, { 1048, 368 }, { 1122, 368 }, { 1197, 368 }, { 1272, 361 }, { 1347, 361 },
+    { 1422, 361 }, { 1497, 361 }, { 1571, 361 }, { 1646, 356 }, { 1721, 356 }, { 1796, 361 },
+    { 1871, 361 }, { 1946, 361 }, { 2020, 361 }, { 2095, 361 }, { 2170, 361 }, { 2245, 361 },
+    { 2320, 0 }, { 2470, 788 }, { 2545, 788 }, { 2620, 817 }, { 2694, 817 }, { 2769, 817 },
+    { 2844, 817 }, { 2919, 817 }, { 2994, 817 }, { 3069, 817 }, { 3143, 848 }, { 3218, 848 },
+    { 3293, 848 }, { 3368, 848 }, { 3443, 0 } };
+#define WOO_TIMES 3
+#define WOO_GAP_MS 400
+static const struct { const unsigned short (*t)[2]; int n, glide; } jingle_tunes[PIC_TUNES] = {
+    { jingle_egg, (int)(sizeof jingle_egg / sizeof jingle_egg[0]), 0 },
+    { jingle_pink, (int)(sizeof jingle_pink / sizeof jingle_pink[0]), 0 },
+    { jingle_woo, (int)(sizeof jingle_woo / sizeof jingle_woo[0]), 1 } };
+// AUTO: CHIME on the first start after a boot, WOO after that (the marker is in RAM, so a
 // reboot brings CHIME back once).
 #define TUNE_PLAYED "/tmp/g3_tune_played"
 static int boot_tune(int set) {
@@ -1015,25 +1030,46 @@ static void buzz_open(void) {
     static const char *f[3] = { BUZZ "/enable", BUZZ "/period", BUZZ "/duty_cycle" };
     for (int i = 0; i < 3; i++) if (g_bz[i] < 0) g_bz[i] = open(f[i], O_WRONLY);
 }
-// One note, held until `until` (CLOCK_MONOTONIC seconds): the tempo does not drift. The PWM
-// stays enabled for the whole tune (switching it off and on between notes clicks); a rest
-// is duty 0.
-static unsigned long g_bz_per;
-static void buzz(unsigned hz, double until) {
-    if (hz >= 50 && hz <= 20000) {
-        unsigned long per = 1000000000UL / hz;
-        if (per != g_bz_per) { buzz_w(2, 0); buzz_w(1, per); g_bz_per = per; }   // duty <= period
-        buzz_w(2, per / 2);
-        buzz_w(0, 1);
-    } else buzz_w(2, 0);
-    double w = until - now_s();
-    if (w > 0) usleep((useconds_t)(w * 1e6));
+#define JRATE 16000                                             // 1-bit updates per second
+#define JPER 20000                                              // PWM period, ns: 50 kHz carrier
+static double g_jph[2], g_jat;                                  // voice phases, next update time
+static int g_jon;
+static void j_sleep_until(double t) {
+    struct timespec ts; ts.tv_sec = (time_t)t; ts.tv_nsec = (long)((t - (double)ts.tv_sec) * 1e9);
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) { }
+}
+// `n` updates of pitch `hz` (0 = silence) on two voices, hz x ma and hz x mb. The buzzer is on
+// only while both voices are high; the PWM is written only when that changes.
+static void j_run(double hz, double ma, double mb, long n) {
+    for (long i = 0; i < n && !g_stop; i++) {
+        int on = 0;
+        if (hz > 0) {
+            g_jph[0] += hz * ma / JRATE; g_jph[0] -= floor(g_jph[0]);
+            g_jph[1] += hz * mb / JRATE; g_jph[1] -= floor(g_jph[1]);
+            on = g_jph[0] < 0.5 && g_jph[1] < 0.5;
+        }
+        if (on != g_jon) { j_sleep_until(g_jat); buzz_w(2, on ? JPER : 0); g_jon = on; }
+        g_jat += 1.0 / JRATE;
+    }
+}
+static void j_notes(const unsigned short (*t)[2], int n) {           // the note and an octave below
+    for (int i = 0; i < n && !g_stop; i++) j_run(t[i][0], 1.0, 0.5, (long)t[i][1] * JRATE / 1000);
+}
+static void j_glide(const unsigned short (*p)[2], int n) {           // the voice pitch x6 and x3
+    for (int i = 0; i + 1 < n && !g_stop; i++) {
+        long len = (long)(p[i + 1][0] - p[i][0]) * JRATE / 10000;
+        for (long k = 0; k < len; k++) {
+            double hz = p[i][1];
+            if (hz > 0 && p[i + 1][1] > 0) hz += (p[i + 1][1] - hz) * (double)k / (double)len;
+            j_run(hz, 6.0, 3.0, 1);
+        }
+    }
 }
 // arg: tune 1..PIC_TUNES, or 0 = the file g_jfile (hdmiin jingle FILE).
 static void *jingle_thread(void *arg) {
     int tune = (int)(intptr_t)arg;
     if (__sync_lock_test_and_set(&g_jbusy, 1)) return NULL;       // another tune is playing
-    static unsigned short t[JMAX][2]; int n = 0;
+    static unsigned short t[JMAX][2]; int n = 0, glide = 0;
     char tpath[64]; snprintf(tpath, sizeof tpath, "/data/local/tmp/g3/hdmi/tune%d.txt", tune);
     FILE *f = tune == 0 ? fopen(g_jfile, "r") : fopen(tpath, "r");
     if (!f && tune == 1) f = fopen(JINGLE_FILE, "r");
@@ -1046,14 +1082,21 @@ static void *jingle_thread(void *arg) {
         }
         fclose(f);
     } else if (tune >= 1 && tune <= PIC_TUNES && jingle_tunes[tune - 1].t) {
-        n = jingle_tunes[tune - 1].n;
+        n = jingle_tunes[tune - 1].n; glide = jingle_tunes[tune - 1].glide;
         memcpy(t, jingle_tunes[tune - 1].t, (size_t)n * sizeof t[0]);
     }
+    // real-time priority and a 1 us timer slack: a late switch smears the sound into static
+    struct sched_param sp = { .sched_priority = 80 };
+    pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+    prctl(PR_SET_TIMERSLACK, 1UL);
     if (access(BUZZ, F_OK) != 0) { FILE *e = fopen("/sys/class/pwm/pwmchip0/export", "w"); if (e) { fputs("1", e); fclose(e); } }
-    buzz_open(); g_bz_per = 0;
-    double at = now_s();
-    for (int i = 0; i < n && !g_stop; i++) { at += t[i][1] / 1000.0; buzz(t[i][0], at); }
-    buzz_w(0, 0); buzz_w(2, 0);
+    buzz_open(); buzz_w(2, 0); buzz_w(1, JPER); buzz_w(0, 1);
+    g_jph[0] = g_jph[1] = 0; g_jon = 0; g_jat = now_s() + 0.002;
+    if (glide) for (int r = 0; r < WOO_TIMES && !g_stop; r++) {
+        if (r) j_run(0, 0, 0, (long)WOO_GAP_MS * JRATE / 1000);
+        j_glide((const unsigned short (*)[2])t, n);
+    } else j_notes((const unsigned short (*)[2])t, n);
+    buzz_w(2, 0); buzz_w(0, 0);
     __sync_lock_release(&g_jbusy);
     return NULL;
 }

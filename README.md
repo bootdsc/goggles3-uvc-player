@@ -23,7 +23,7 @@ raw usbfs, decodes the stream, and feeds DJI's video renderer from an ordinary p
 - Corrects the colour range: capture cards send full-range JPEG, the goggles' video plane
   expects BT.601 limited range, so an uncorrected picture is too contrasty and oversaturated.
 - A settings menu on the joystick: brightness, contrast, saturation, white balance
-  (warm / neutral / cool), and the boot tune (AUTO, OFF, CHIME, PINK, DUN).
+  (warm / neutral / cool), and the boot tune (AUTO, OFF, CHIME, PINK, WOO).
 - A short start-up splash (built in, or your own: see [Splash](#splash)).
 - Starts only from a triple-tap (or `hdmi.sh on`). If the card leaves the bus (unplugged, or the
   screens sleep when you take the goggles off) and is back within 5 seconds, the picture
@@ -212,33 +212,54 @@ closes after a change.
 | Contrast | -10 .. +10 | 4 % |
 | Saturation | -10 .. +10 | 5 % |
 | White balance | warm, neutral, cool | 6 chroma levels |
-| Boot tune | OFF, CHIME, PINK, DUN, AUTO | plays a preview when changed |
+| Boot tune | OFF, CHIME, PINK, WOO, AUTO | plays a preview when changed |
 
 Brightness here is the picture's own; the goggles' panel brightness is not reachable from the
 player yet.
 
 ## Boot tune
 
-A short chiptune on the goggles' piezo buzzer plays with the splash (PWM channel 1, 50 % duty,
-full volume), chosen in the menu's last row:
+A short chiptune on the goggles' piezo buzzer plays with the splash, chosen in the menu's last
+row. The player is 1-bit, the way 1980s home computers and PC speakers made music: each tune is
+two square-wave voices (the note and an octave below) mixed down to one bit, so the buzzer is
+fully on only while both voices are high. The buzzer's PWM (channel 1) runs a 50 kHz carrier
+switched between 0 and 100 % duty 16000 times a second, from a real-time thread that sleeps
+between switches (about 15 % of one core while a tune plays). Two voices on one bit sound fuller
+and louder than a plain tone.
 
 | Tune | What |
 |---|---|
-| AUTO (default) | CHIME on the first start after each boot, DUN on every start after that |
+| AUTO (default) | CHIME on the first start after each boot, WOO on every start after that |
 | CHIME | a chiptune Easter egg, about 3.4 s |
 | PINK | the Pink Panther theme's first phrase, to its final note, about 4.6 s |
-| DUN | the classic dramatic sting: dun, dun, duuun (trilled), 2.2 s |
+| WOO | a short "uwu" voice glide, three times back to back, 1.8 s |
 | OFF | silence |
 
 AUTO keeps the Easter egg to once per boot: a marker in RAM (`/tmp/g3_tune_played`) remembers
 it has played, and a reboot clears it. Picking a tune in the menu plays that one every time.
 
+### Why is a classic playing in my goggles?
+
+Yes, you got surprised by a piezo buzzer. Two things about that.
+
+First, it is a great song. If you have only ever heard it as a meme, listen to the whole thing
+at least once, start to finish, and watch the music video. It holds up.
+
+Second, the real point: the demoscene is not dead. A single piezo buzzer, the kind that only
+ever goes beep, can play real music when you treat it like the PC speakers and home computers
+of the 1980s did. Go and look at how this works: the tune tables and the player are a few
+hundred lines in `hdmiin.c` (search for `jingle`), and `tools/` has the converters. Then take
+it, make it better, put better songs in it, and give your own apps a voice. Chiptunes live on
+as long as someone keeps writing them.
+
 Any slot can be replaced by your own notes: `/data/local/tmp/g3/hdmi/tuneN.txt` (N = 1..3;
-`jingle.txt` also counts for tune 1; tune 1 CHIME, 2 PINK, 3 DUN), one `FREQ_HZ MS` pair per line (`0 MS` is a rest, `#`
+`jingle.txt` also counts for tune 1; tune 1 CHIME, 2 PINK, 3 WOO), one `FREQ_HZ MS` pair per line (`0 MS` is a rest, `#`
 starts a comment). `tools/rtttl2jingle.py` makes that file from an RTTTL ringtone: `--up 2`
 moves a tune written around octave 5 into the buzzer's loud band (about 2 to 4 kHz), `--ff
 1.35` plays it fast-forwarded like the built-in ones. `hdmiin jingle [1|2|3|FILE]` plays a
-tune alone; `-J 0` turns the tune off whatever the menu says.
+tune alone; `-J 0` turns the tune off whatever the menu says. `tools/buzz3.c` is a small
+standalone tool that plays any raw 8-bit sample file on the buzzer, 1-bit or PCM, for trying
+your own sounds.
 
 ## Splash
 
