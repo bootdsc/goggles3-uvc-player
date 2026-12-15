@@ -16,8 +16,8 @@ raw usbfs, decodes the stream, and feeds DJI's video renderer from an ordinary p
 
 ## What it does
 
-- Once started, finds the UVC device on the USB-C port and shows it full-screen in both eyes,
-  each eye at its own display timing (left 1920x1080, right 1280x720 on the Goggles 3).
+- Once started, finds the UVC device on the USB-C port and shows it full-screen in both eyes:
+  both eyes are switched to the input's resolution and get the same unscaled picture.
 - Nothing starts on its own when a card is plugged in: you start it (triple-tap BACK, or
   `hdmi.sh on`), so it never takes over the screens when you do not want it.
 - Corrects the colour range: capture cards send full-range JPEG, the goggles' video plane
@@ -42,13 +42,10 @@ raw usbfs, decodes the stream, and feeds DJI's video renderer from an ordinary p
 - **Known limitation:** you cannot go straight from the UVC player to the pass-through
   cameras, or from the camera view to the UVC player (it fails back to the home screen).
   Go back to the home screen first, then open the other one. Fixes welcome.
-- **Known issue, being fixed:** the two eyes do not get the same picture yet. DJI runs the
-  left eye at 1920x1080 100 Hz and the right at 1280x720 59 Hz, so a 720p input is upscaled
-  in software for the left eye only. The fix sets both eyes to the input's own timing
-  (720p in, 720p out on both; 1080p in, 1080p out on both), as the camera view does.
-- **Known issue:** the goggles' own date/uptime readout shows over the picture in the left
-  eye. The camera view hides it by switching the left eye to 720p timing; doing the same
-  here is the planned fix.
+- **Both eyes, same picture, no scaling:** the player switches both eyes to the input's own
+  timing (720p in: 1280x720 on both; 1080p in: 1920x1080 on both), the way the camera view
+  does, and puts the goggles' own timings back when it stops. At 720p the goggles' date/uptime
+  readout is not shown.
 - **Joystick** (while the player runs): UP / DOWN opens the picture menu and moves between
   rows, LEFT / RIGHT changes the value. It closes after 4 s without a key.
 
@@ -60,10 +57,10 @@ raw usbfs, decodes the stream, and feeds DJI's video renderer from an ordinary p
 - Assembles UVC payloads into frames and decodes MJPEG to NV12 with `jpgdec.c` (Annex K
   default tables, restart markers, 4:2:2 / 4:2:0 / 4:4:4). Multi-threaded, frames kept in
   order, the oldest waiting frame dropped if decode falls behind.
-- Learns each eye's display timing (a short-lived child process opens the renderers and reads
-  their output size), applies the colour tables, scales to each eye (720p goes to the 1080p
-  eye by a NEON x1.5 scaler and to the 720p eye as it is) and renders through
-  `OMX.dji.iv_renderer.yuv.liveview` on both eyes. If an eye's timing changes while running,
+- Sets both eyes' display timing to the input's resolution (`duss_hal_display_timing_set`,
+  res 1901 = 1280x720, 2011 = 1920x1080), keeps the originals in `/tmp/hdmi/timing_orig` and
+  restores them on stop (`hdmiin timing restore` does it by hand). Then applies the colour
+  tables and renders the same picture through `OMX.dji.iv_renderer.yuv.liveview` on both eyes. If an eye's timing changes while running,
   the player exits with code 7 and the supervisor restarts it at the new size.
 
 See [NOTES.md](NOTES.md) for the detailed device findings (USB-C role control, media-server

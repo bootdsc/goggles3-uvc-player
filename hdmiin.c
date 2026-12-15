@@ -990,7 +990,10 @@ static void timing_for_input(int w, int h) {
         int r = timing_set(d, res, &old[d]);
         printf("eye %d: timing %u -> %u%s\n", d, old[d], res, r ? " FAILED" : "");
     }
-    if (!have && old[0] && old[1]) {
+    // A read of 0 (seen on the right eye just after boot): the stock timing, left 1080p, right 720p.
+    if (!old[0]) old[0] = RES_1080P;
+    if (!old[1]) old[1] = RES_720P;
+    if (!have) {
         mkdir("/tmp/hdmi", 0755);
         FILE *f = fopen(TIMING_ORIG ".tmp", "w");
         if (f) { fprintf(f, "%u %u\n", old[0], old[1]); fclose(f); rename(TIMING_ORIG ".tmp", TIMING_ORIG); }
