@@ -121,8 +121,11 @@ more than resolution for a live feed.
 `hdmiin measure` reads a black/white timing strip out of each decoded frame and logs,
 per frame, the encoded source-clock value and the goggles' wall-clock time at frame arrival
 and after decode. Paired with a PC-side clock-offset measurement, this gives the added
-latency of the UVC input path (card + USB + usbfs + decode), before DJI's renderer. A
-measured figure for the MS2109 at 720p60 will be added here.
+latency of the UVC input path (card + USB + usbfs + decode), before DJI's renderer.
+
+No absolute figure yet. In a side-by-side camera test with an MS2109 at 720p60, the goggles
+ran about 11 ms behind the source laptop's own panel. An absolute end-to-end number needs an
+electrical reference (for example a light sensor on the lens).
 
 ## PC tools (`tools/`)
 

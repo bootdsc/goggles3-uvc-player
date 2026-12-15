@@ -95,3 +95,41 @@ running file). `hdmiin list | grab N DIR | play | bench FILE` ; options `-s WxH 
 - 720p60 (needs 3 to 4 decode threads) and 1080p30; pick the default with the owner.
 - Colour range (JPEG full range vs the renderer's conversion).
 - Sound: the card's UAC audio to the goggles' audio output.
+
+## Planned features (owner, 2026-12-14)
+
+- **On-goggles menu for external video input** (first in-app menu in any of these projects),
+  driven by the joystick. The MS2109's output is too contrasty and badly oversaturated, so:
+  - **Brightness**: keep the goggles' normal brightness control reachable while on external input.
+  - **Saturation** adjustment.
+  - **White balance / colour temperature** with fast-cycle presets: **warm / neutral / cool**.
+- **Boot / splash screen** on start-up: a "Cyberdeck Cafe" graphic that moves and shimmers,
+  with a travelling sparkle that shoots across then collapses into the feed. Owner supplies the
+  graphic (deep-fried and animated) from another session. **Short on screen on purpose** — long
+  enough to be the owner's stamp, short enough that nobody wants to disable it.
+
+## Known bugs to fix (owner saw these 2026-12-14, needs on-device debug)
+
+1. **DJI date/uptime OSD shows over HDMI input.** The always-on DJI system OSD (date +
+   uptime, right-hand side, vertically centred, DJI font) stays visible during HDMI input.
+   It is suppressed only by the camera pass-through viewer, so pass-through does something
+   beyond our `/tmp/vst_hide`. Find that and apply it in HDMI mode. (It sits mid-right, clear
+   of the top timing strip, so it does NOT affect the latency measurement.)
+2. **Double-tap BACK collides with HDMI mode.** With HDMI up, a double-tap brought the camera
+   pass-through onto the RIGHT eye while the LEFT eye kept HDMI, with a resolution "swish",
+   and for a moment a ~50% HDMI-over-camera composite. HDMI player (left plane) and the
+   double-tap target fighting over planes/cameras. (Note: g3btn routes double-tap to
+   sdrplay when `/data/local/tmp/vst/dtap_player` exists.)
+3. **Squish after a face-off/on cycle.** After the screens sleep (face away) and wake, the
+   card is cut off the bus and the player restarts; it comes back on the LEFT eye only, in a
+   much smaller/"squished" resolution (still sharp), pass-through gone. Player renegotiation
+   or plane/scale config on re-enumeration.
+4. **Exit (triple-tap) lands on a bad home screen.** Exiting HDMI drops to the home screen
+   running left-eye only with an interlaced glitch (seen repeatedly). Workmode/plane cleanup
+   on exit is not fully restoring the stock display.
+5. **Face-detection auto-sleep re-enables itself** a short while after being turned off. It is
+   a needed function; want a test-time pause rather than a permanent disable. NB: during a
+   latency capture the goggles must stay awake or the card drops off the bus mid-run.
+6. **Camera pass-through zoom/crop wrong** (low priority, parked by owner). Pass-through looks
+   very wide and zoomed ~1.7x, top and bottom cropped, like an early uncropped mode and at a
+   lower-resolution crop than usual. Belongs to goggles-camera-passthrough, not this player.
