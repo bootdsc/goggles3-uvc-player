@@ -158,6 +158,13 @@ Exit codes: 0 stopped, 2 usage, 3 no card, 4 format refused, 5 display failed, 6
 Brightness here is the picture's own; the goggles' panel brightness is not reachable from the
 player yet. Settings are read at start and saved when the menu closes after a change.
 
+## Jingle
+
+A short tune on the goggles' piezo buzzer plays with the splash (PWM channel 1, 50 % duty,
+full volume). Your own tune: `/data/local/tmp/g3/hdmi/jingle.txt`, one `FREQ_HZ MS` pair
+per line (`0 MS` is a rest, `#` starts a comment). An empty file is silence; `-J 0` turns it
+off.
+
 ## Splash
 
 About 1.5 s at start: "CYBERDECK CAFE" in shimmering amber dots, a sparkle shooting across,

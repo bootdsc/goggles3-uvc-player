@@ -941,6 +941,53 @@ static int bench(const char *path, int n) {
 
 // Display side of play and demo: per-eye sizes, renderers, picture settings, splash, joystick.
 static pthread_t g_th_keys, g_th_splash; static int g_keys, g_spl;
+
+// ------------------------------------------------------------------ start-up jingle
+// The goggles' piezo buzzer is PWM channel 1 (/sys/class/pwm/pwmchip0/pwm1, the one DJI's
+// test_buzzer drives). 50 % duty is full volume. The tune: JINGLE_FILE if present, one
+// "FREQ_HZ MS" pair per line (FREQ 0 = a rest, # starts a comment), else the built-in one.
+// -J 0 turns it off; an empty JINGLE_FILE is silence.
+#define BUZZ "/sys/class/pwm/pwmchip0/pwm1"
+#define JINGLE_FILE "/data/local/tmp/g3/hdmi/jingle.txt"
+#define JMAX 256
+static const unsigned short jingle_builtin[][2] = {
+    { 2093, 90 }, { 0, 20 }, { 2637, 90 }, { 0, 20 }, { 3136, 90 }, { 0, 20 },
+    { 4186, 140 }, { 0, 60 }, { 3136, 90 }, { 4186, 320 } };
+static int g_jingle = 1;
+static pthread_t g_th_jingle; static int g_jin;
+static void buzz_w(const char *f, unsigned long v) {
+    char p[96]; snprintf(p, sizeof p, BUZZ "/%s", f);
+    FILE *o = fopen(p, "w"); if (o) { fprintf(o, "%lu", v); fclose(o); }
+}
+static void buzz(unsigned hz, unsigned ms) {
+    if (hz >= 50 && hz <= 20000) {
+        unsigned long per = 1000000000UL / hz;
+        buzz_w("enable", 0); buzz_w("duty_cycle", 0);                // duty must stay <= period
+        buzz_w("period", per); buzz_w("duty_cycle", per / 2); buzz_w("enable", 1);
+    } else buzz_w("enable", 0);
+    usleep(ms * 1000u);
+}
+static void *jingle_thread(void *arg) {
+    (void)arg;
+    static unsigned short t[JMAX][2]; int n = 0;
+    FILE *f = fopen(JINGLE_FILE, "r");
+    if (f) {
+        char line[128];
+        while (n < JMAX && fgets(line, sizeof line, f)) {
+            unsigned hz, ms;
+            if (line[0] == '#' || sscanf(line, "%u %u", &hz, &ms) != 2 || ms > 5000) continue;
+            t[n][0] = (unsigned short)(hz > 20000 ? 0 : hz); t[n][1] = (unsigned short)ms; n++;
+        }
+        fclose(f);
+    } else {
+        n = (int)(sizeof jingle_builtin / sizeof jingle_builtin[0]);
+        memcpy(t, jingle_builtin, sizeof jingle_builtin);
+    }
+    if (access(BUZZ, F_OK) != 0) { FILE *e = fopen("/sys/class/pwm/pwmchip0/export", "w"); if (e) { fputs("1", e); fclose(e); } }
+    for (int i = 0; i < n && !g_stop; i++) buzz(t[i][0], t[i][1]);
+    buzz_w("enable", 0); buzz_w("duty_cycle", 0);
+    return NULL;
+}
 // ------------------------------------------------------------------ eye timing
 // Both eyes are switched to the input's own timing (720p in: 1280x720 on both; 1080p in:
 // 1920x1080 on both), as the camera view does, so both eyes get the same unscaled picture.
@@ -1072,12 +1119,14 @@ static int display_start(int eye, int ow, int oh, int rfps, int splash, int rang
         }
         g_splash_t0 = now_s(); g_splash_end = g_splash_t0 + dur;
         g_spl = pthread_create(&g_th_splash, NULL, splash_thread, NULL) == 0;
+        if (g_jingle) g_jin = pthread_create(&g_th_jingle, NULL, jingle_thread, NULL) == 0;
     }
     g_keys = pthread_create(&g_th_keys, NULL, keys_thread, NULL) == 0;
     return 0;
 }
 static void display_stop(int restore) {
     if (g_spl) pthread_join(g_th_splash, NULL);
+    if (g_jin) pthread_join(g_th_jingle, NULL);
     if (g_keys) pthread_join(g_th_keys, NULL);       // saves unsaved menu changes
     if (restore && access(TIMING_ORIG, F_OK) == 0) {  // not on exit 7: the restart sets it again
         fflush(stdout);
@@ -1122,6 +1171,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(o, "-S")) splash = atoi(v) != 0;
         else if (!strcmp(o, "-R")) range = atoi(v) != 0;
         else if (!strcmp(o, "-T")) g_timing = atoi(v) != 0;
+        else if (!strcmp(o, "-J")) g_jingle = atoi(v) != 0;
     }
     if (eye < 0 || eye > 2) return 2;
     if (nthr < 1) nthr = 1; if (nthr > 4) nthr = 4;
