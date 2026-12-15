@@ -14,6 +14,20 @@ raw usbfs, decodes the stream, and feeds DJI's video renderer from an ordinary p
 > renderer and the rooted shell. Whether it runs unchanged on consumer firmware is not yet
 > established. See [Portability](#portability).
 
+## Tested devices
+
+Three different UVC devices, none of which needed a code change:
+
+| Device | Kind | VID:PID | Stream | Result |
+|---|---|---|---|---|
+| MacroSilicon MS2109 USB HDMI capture card | HDMI capture | `534d:2109` | MJPEG 1280x720 at 60 (also 1280x720 at 30) | the reference device; at 720p30: 30.0 fps in, 30.0 shown, 0 dropped |
+| 8MP USB Camera (generic webcam) | webcam | `32e4:8430` | MJPEG 1280x720 | 24.6 fps in (what the camera sends), all shown, 0 dropped; clean picture, no flicker or glitches seen |
+| Arducam B0592 (OV9281, mono global shutter) | camera | `0c45:6366` | MJPEG 1280x720 at 100 | 100.9 fps in, 97.1 shown; sharp picture |
+
+Both cameras feel noticeably more immediate than the HDMI card path, and than the goggles'
+own camera pass-through. That's by eye only, not a measurement. `hdmiin list` prints every
+mode a device offers. If you try another device, a report with that output is welcome.
+
 ## What it does
 
 - Once started, finds the UVC device on the USB-C port and shows it full-screen in both eyes:
