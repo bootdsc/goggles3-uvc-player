@@ -28,6 +28,7 @@
 #define WIFI_OFF "sh /data/local/tmp/g3/wifi.sh off"
 #define HDMI_TOGGLE "sh /data/local/tmp/g3/hdmi.sh toggle"
 #define HDMI_WANT "/tmp/hdmi/want"
+#define NET_WANT  "/tmp/net/want"     // net mode (goggles-hdmi-in net.sh) owns the planes too
 #define PLAYER_SWITCH "/data/local/tmp/vst/dtap_player"
 #define PLAYER_TOGGLE "sh /data/local/tmp/vst/sdrplay.sh toggle"
 #define GAP_MS  450
@@ -63,6 +64,7 @@ static void toggle_passthrough(void) {
     // HDMI input (goggles-hdmi-in) owns the video planes while it is on; pass-through or the
     // analog player on top of it broke both pictures (bug 2, 2026-12-14).
     if (access(HDMI_WANT, F_OK) == 0) { logf_("double-tap ignored: HDMI input on"); return; }
+    if (access(NET_WANT, F_OK) == 0) { logf_("double-tap ignored: net input on"); return; }   // 2026-12-15: left eye lost
     if (access(PLAYER_SWITCH, F_OK) == 0) {
         logf_("double-tap: analog player toggle");
         if (fork() == 0) { setsid(); execl("/system/bin/sh", "sh", "-c", PLAYER_TOGGLE, (char *)NULL); _exit(127); }

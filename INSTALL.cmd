@@ -27,6 +27,7 @@ call :put "%HERE%boot\boot.d\10-defaults.sh" /data/local/tmp/g3/boot.d/10-defaul
 call :put "%HERE%boot\boot.d\20-g3btn.sh"  /data/local/tmp/g3/boot.d/20-g3btn.sh || goto end
 call :put "%HERE%hdmi\hdmiin"              /data/local/tmp/g3/hdmi/hdmiin || goto end
 call :put "%~dp0hdmi.sh"                   /data/local/tmp/g3/hdmi.sh || goto end
+call :put "%~dp0net.sh"                    /data/local/tmp/g3/net.sh || goto end
 
 "%ADB%" shell -n "chmod 755 /data/local/tmp/vst/vstctl /data/local/tmp/g3/g3btn /data/local/tmp/g3/*.sh /data/local/tmp/g3/boot.d/*.sh /data/local/tmp/g3/hdmi/hdmiin; chmod 644 /data/local/tmp/vst/vst_ui.so; sh /data/local/tmp/g3/install.sh && (kill $(pidof g3btn) 2>/dev/null; setsid sh /data/local/tmp/g3/boot.d/20-g3btn.sh </dev/null >/dev/null 2>&1 &) ; sleep 1; echo button daemon pid: $(pidof g3btn)"
 echo.

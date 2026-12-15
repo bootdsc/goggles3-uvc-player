@@ -4,10 +4,12 @@
 #
 #   sh hdmi.sh on | off | toggle | status | awake [MIN]
 #
-# "on" (the triple-tap) starts a supervisor that runs the player. It is the only way in: when
-# the card leaves the bus (unplugged, or the screens sleep off your face) or is not there at
-# start, HDMI mode ends and the stock UI and workmode 1 come back, unless the card is back
-# within 5 s (a short dropout): then the player restarts. Nothing else restarts it.
+# "on" (the triple-tap) starts a supervisor that runs the player. It is the only way in. With no
+# card at start, a waiting screen shows ("NO CAMERA", the menu works) until one is plugged in,
+# then the player starts; 5 min with none ends HDMI mode. When the card leaves the bus while
+# playing (unplugged, or the screens sleep off your face), HDMI mode ends and the stock UI and
+# workmode 1 come back, unless the card is back within 5 s (a short dropout): then the player
+# restarts. Nothing else restarts it.
 # The player leaves with 7 when an eye's display timing changed: restarted at once, so the
 # picture matches the new timing. The splash plays on the first start of an "on" only.
 #
@@ -32,6 +34,10 @@ VSTCTL=/data/local/tmp/vst/vstctl
 T=/sys/class/typec_usb_0/typec_usb
 mkdir -p $R
 
+ui_planes() {   # ui_planes 0 | P : DJI's UI planes (clock, date) hidden / back to per-pixel alpha
+  echo "setparam,vop=0,plane=5,blend=1-$1-2-0-0-0" > /proc/display/testcmd 2>/dev/null
+  echo "setparam,vop=0,plane=6,blend=1-$1-1-0-0-0" > /proc/display/testcmd 2>/dev/null
+}
 alive() { [ -f $1 ] && kill -0 "$(cat $1)" 2>/dev/null; }
 say() { echo "$(date '+%T') $*" >> $LOG; echo "$*"; }
 pc_attached() { [ "$(cat $T/attach_state)" = "as_ufp" ] && [ "$(cat $T/vbus_state)" = "1" ]; }
@@ -44,11 +50,23 @@ have_card() {
 
 disp_state() { grep -E "out mode|out port" /proc/display/status 2>/dev/null; }
 
+# Before the player or the waiting screen: pass-through off, the media server to workmode 11 (the
+# left-eye video plane is held in workmode 1, liveview; in 11, DJI's wireless streaming mode, it
+# is free; the end of "run" switches back), the UI layers hidden. Safe to run twice.
+prep_display() {
+  if [ "$(cat $VCTL 2>/dev/null)" = "1" ]; then echo 0 > $VCTL; sleep 2; fi     # pass-through off first
+  WM=$($VSTCTL wm 2>&1 | grep -o 'wm=[0-9]*' | cut -d= -f2)
+  if [ "$WM" = "1" ]; then $VSTCTL setwm 11 >/dev/null 2>&1; echo 1 > $R/wm_restore; fi
+  echo 1 > $HIDE
+  ui_planes 0      # DJI's clock and date gone; one blender register, no cost per frame
+}
+
 # Supervisor loop (runs detached as "sh hdmi.sh run").
 do_run() {
   echo $$ > $SUPF
   HOSTTRY=0
   STARTS=0
+  WAITED=0
   RC=0
   while [ -f $WANT ]; do
     if pc_attached; then echo "$(date '+%T') a PC is on the port: HDMI mode ended" >> $LOG; break; fi
@@ -60,21 +78,31 @@ do_run() {
     else
       HOSTTRY=0
     fi
-    # Only a triple-tap (or "on") starts the picture. No card within 10 s of the port going
-    # to host: HDMI mode ends. Nothing waits for a card to come back later.
+    # Only a triple-tap (or "on") starts the picture. No card within 3 s of the port going to
+    # host: the waiting screen (once per "on"), which hands over to the player when a card comes.
     i=0
-    while [ -f $WANT ] && ! have_card && [ $i -lt 20 ]; do sleep 0.5; i=$((i + 1)); done
+    while [ -f $WANT ] && ! have_card && [ $i -lt 6 ]; do sleep 0.5; i=$((i + 1)); done
     [ -f $WANT ] || break
     if ! have_card; then
       [ $HOSTTRY -gt 0 ] && [ $HOSTTRY -le 3 ] && continue     # port only just switched: once more
-      echo "$(date '+%T') no capture card: HDMI mode ended" >> $LOG; break
+      if [ $WAITED = 1 ]; then echo "$(date '+%T') no capture card: HDMI mode ended" >> $LOG; break; fi
+      WAITED=1
+      prep_display
+      SPL=""; [ $STARTS -gt 0 ] && SPL="-S 0"
+      STARTS=$((STARTS + 1))
+      $BIN wait $(cat $G/hdmi/opts 2>/dev/null) $SPL >> $LOG 2>&1 &
+      echo $! > $PIDF
+      wait $!
+      RC=$?
+      rm -f $PIDF
+      echo "$(date '+%T') waiting screen ended, code $RC" >> $LOG
+      # 8 = a card came: start the player. 7 = timing changed: wait again. 3 = 5 min, no card.
+      [ $RC = 8 ] && [ -f $WANT ] && continue
+      [ $RC = 7 ] && [ -f $WANT ] && { WAITED=0; continue; }
+      [ $RC = 3 ] && echo "$(date '+%T') no capture card for 5 min: HDMI mode ended" >> $LOG
+      break
     fi
-    if [ "$(cat $VCTL 2>/dev/null)" = "1" ]; then echo 0 > $VCTL; sleep 2; fi     # pass-through off first
-    # The media server holds the left-eye video plane (vop0 plane 4) in workmode 1 (liveview).
-    # In workmode 11 (DJI's wireless streaming mode) it is free. Switch; "off" switches back.
-    WM=$($VSTCTL wm 2>&1 | grep -o 'wm=[0-9]*' | cut -d= -f2)
-    if [ "$WM" = "1" ]; then $VSTCTL setwm 11 >/dev/null 2>&1; echo 1 > $R/wm_restore; fi
-    echo 1 > $HIDE
+    prep_display
     SPL=""; [ $STARTS -gt 0 ] && SPL="-S 0"        # the splash only on the first start of an "on"
     STARTS=$((STARTS + 1))
     $BIN play $(cat $G/hdmi/opts 2>/dev/null) $SPL >> $LOG 2>&1 &
@@ -103,6 +131,7 @@ do_run() {
   done
   rm -f $WANT $PIDF
   $BIN timing restore >> $LOG 2>&1     # the eyes' own timings back, even after a player crash
+  ui_planes P
   echo 0 > $HIDE
   pc_attached || echo 0 > $T/otg_state
   if [ -f $R/wm_restore ]; then rm -f $R/wm_restore; $VSTCTL setwm 1 >/dev/null 2>&1; fi
@@ -137,6 +166,7 @@ do_awake() {
 
 do_on() {
   [ -f $WANT ] && alive $SUPF && { echo "already on"; return 0; }
+  if [ -f /tmp/net/want ]; then say "ERROR: net input is on. Turn it off first (net.sh off)."; return 1; fi
   [ -f $LOG ] && [ "$(stat -c %s $LOG)" -gt 262144 ] && : > $LOG
   if pc_attached; then
     say "ERROR: a PC is on the USB-C port. Unplug it, plug in the capture card, try again."
@@ -161,6 +191,7 @@ do_off() {
   i=0
   while alive $SUPF && [ $i -lt 20 ]; do sleep 0.3; i=$((i + 1)); done
   alive $PIDF && kill -KILL "$(cat $PIDF)" 2>/dev/null
+  [ -f /tmp/net/want ] || ui_planes P
   say "HDMI input off"
 }
 

@@ -117,6 +117,56 @@ running file). `hdmiin list | grab N DIR | play | demo [S] | bench FILE` ; optio
   shorten it: Wi-Fi start-up this early in boot panics the unit, and the crash guard did
   not stop the loop. Any boot-timing change gets its own test boot with the owner watching.
 
+## Findings 2026-12-15 evening: one source feeds both eyes (owner saw it)
+
+- Kernel, when the player asked vop1 for res 2011: `vop 1: failed to get panel mode 2011`.
+  vop1 knows only 1280x720 at 59.9 Hz (62.5 MHz, 2 lanes, dsi_host1 `lanes_num_max` 2).
+- vop0 runs 1920x1080 at 100.08 Hz on 4 lanes (237.6 MHz, 1.68 Gbit/s per lane) into a
+  Pixelworks Iris 6 (`soc:pxlw,iris`, input dsi_host0 only, PT mode). The Iris has four
+  panel modes, all FHD: `pxlw,iris_cfg_seeya_fhd_{100,90,60,50}fps_video`, output on MIPI
+  virtual channels 2 and 3. Panel node `seeya_049wd0x`: one node for both eyes (left and
+  right supplies), CPLD with mode_2d / mode_3d, `trans_vic_3D` = 1901.
+- Test, `-Z 1 -e 0` (left renderer only, no right eye copy), carpet 1080p100 120M, 60 s, three
+  runs. Owner: both eyes show the picture. Player: 100 in, 99 to 100 shown, 5944 of 5970
+  shown, decode 6.6 to 8 ms, copy 0.
+- The info line's `L 100HZ R 59HZ` comes from `read_panel_hz()`: the two vops' modes from
+  `/proc/display/status`, drawn into vop0's picture. The R value is vop1's setting, not
+  what the right eye shows. Every earlier "right eye at 59" reading came from this text.
+- Before (both renderers, right eye copy): 76 to 92 shown, copy 10 ms per frame.
+- Motion test (`goggles-fractal/motion_shader.glsl`, `--pattern motion`), left only, 60 s and
+  120 s: 98 to 100 shown, decode 4.5 to 5 ms. Owner, by eye, blinking and scanning: both eyes
+  "flawlessly in sync". Refresh per eye not measured; light sensors on the lenses with an
+  RP2350 or ESP32 would measure it (owner has sensors, see INVENTORY).
+
+## Cameras on the capture path, 2026-12-15 evening (owner at the glass)
+
+| Camera | Stream | In | Shown | Decode | Owner |
+|---|---|---|---|---|---|
+| Arducam OV9281 mono, 120 fps class | mjpg 1280x720 100 fps, bulk | 100.7 to 101.1 fps | 92 to 100 fps | 17 ms rising to 25.7 ms over the run | "the best I've ever seen this camera look", "definitely 100", LED trails visible |
+| 8MP USB camera | mjpg 1280x720 30 fps, iso 2400 B | 23.8 to 24.6 fps | all | 28 to 29.7 ms | "smooth as silk", "looks perfect" |
+
+- Both eyes ran at the 720p timing (1901, 59.91 Hz) in this path, so the glass refreshes 59.9
+  times a second whatever the camera sends. Keeping 1080p 100 Hz with a 720p camera needs a
+  x1.5 scale (CPU or the plane scaler `duss_hal_display_plane_scale_set`, untried).
+- The OV9281 run shows the CPU JPEG decoder near its limit at 100 fps (late drops toward the end).
+- Unplug during play: clean close (code 6, HDMI mode ended after 5 s). Quick unplug and replug:
+  "card back within 5 s: restarting", picture back in 1.8 s by the owner's count.
+- Info line "PANEL 59HZ": the kernel's status prints the whole number of 59.912 Hz.
+
+## Staged, not live (2026-12-15 evening, built while the owner was away)
+
+On the goggles as `hdmi/hdmiin.staged` (md5 12b18c1f) and `hdmi.sh.staged` (md5 a9ef5c16); the live
+files are unchanged (`hdmiin` b4e5522a, `hdmi.sh` efaae73c). To switch: back up both live files,
+`mv` the staged ones over them, then test with the owner at the glass.
+- Menu row 8, CAMERA FPS 60 / 100 (saved as `cam=` in the picture file). Used by `play` when the
+  options have no `-r`; a change restarts the player (exit 7, like 3D SPLIT).
+- `hdmiin wait`: dark "NO CAMERA" screen with the menu; exit 8 when a USB video interface
+  appears, 3 after 300 s. hdmi.sh runs it once per "on" when no card shows within 3 s
+  (was: 10 s, then HDMI mode ended). Unplug during play still ends HDMI mode after 5 s.
+- Info line panel rate rounded from `/proc/display/timing` (59.912 shows as 60, 100.079 as 100).
+- The live `hdmi.sh` lacks the repo's "net input is on" guard in `on`; the staged one has it.
+- Not run yet: nothing of this has been on the glass.
+
 ## Findings 2026-12-14 (checked on the device or in DJI binaries)
 
 ### Display layout (`/proc/display/status`, `/proc/display/plane`)
@@ -221,8 +271,9 @@ the button daemon needs BACK for the triple-tap.
 
 ## Latency test (2026-12-14): ABANDONED
 
-The strip method times from the browser's compose and cannot give an absolute figure. See
-`latency/HANDOFF.md`. Kept for reference:
+The strip method times from the browser's compose and cannot give an absolute figure. The
+player's `measure` and `flip` modes stay in; the PC-side scripts named below are not published.
+Kept for reference:
 
 
 - `hdmiin measure [N]` logs `M <v> <tarr> <tdec>`: `v` = low 16 bits of the source PC's epoch ms
@@ -233,3 +284,81 @@ The strip method times from the browser's compose and cannot give an absolute fi
   `latency/meas_arm.sh` runs the capture hands-free while the card holds the port.
 - Owner found the source output runs clean at **70.07 Hz** (75.03 tears into 16 copies — card
   input-timing ceiling). Plan: run the test at ~70 Hz, then at 60 Hz, and compare.
+
+## DJI clock and UI hidden during our modes, 2026-12-15
+
+The clock, date and every other DJI UI element sit on VOP0's two graphics planes, plane 5
+(gfx0, order 2) and plane 6 (gfx1, order 1), blended per pixel over our video plane (plane 4).
+The display driver's test command sets a plane's blending:
+
+| Command | Effect |
+|---|---|
+| `echo 'setparam,vop=0,plane=5,blend=1-0-2-0-0-0' > /proc/display/testcmd` | gfx0 fully transparent |
+| `echo 'setparam,vop=0,plane=6,blend=1-0-1-0-0-0' > /proc/display/testcmd` | gfx1 fully transparent |
+| same with `1-P-2-0-0-0` and `1-P-1-0-0-0` | back to DJI's per pixel alpha |
+
+Format from `echo setparam,help > /proc/display/testcmd` (dmesg): `blend=$en-$alpha-$order-$pos-$x-$y`,
+alpha 0 to 255 or P for per pixel. Read back in `/proc/display/plane`.
+Cost: none per frame; it is one register setting in the blender. Frame rate unchanged:
+
+| Run | Layers | Shown |
+|---|---|---|
+| carpet 120 Mbit/s, 5 min | hidden | 98.8 to 99.8 fps |
+| planet 80 Mbit/s, 76 s | hidden | 88 to 97 fps (laptop limited, see below) |
+
+Owner on glass: clock and calendar gone. Decision (owner): hidden in every one of our modes, restored
+on every way out. Built 2026-12-15: `ui_planes 0` in net.sh's run and hdmi.sh's prep_display
+(player and waiting screen), `ui_planes P` at each supervisor's exit and in each "off" (unless
+the other mode is on, for a supervisor killed before its exit ran). Installed; net on/off
+checked in /proc/display/plane (alpha 0, then pixel). Goggles backups `*.sh.before-clock`.
+
+A clean Mandelbrot run (121 s, nothing else on the laptop) still fell from 100 to 89 fps at
+10 to 15 s. The first local receiver test (91.3 fps) ran the committed sender with `-re`, before
+today's pacing change, and shows the same fall.
+
+Same help lists `convert=r2y:$type-y2r:$type` (types 709L, 709, 601L, 601, test, user) and
+`scale=$en-$type-$w-$h`: leads for the colour vision options and for a hardware 720p to 1080p scale.
+
+## Planet and obbe at about 90 fps: the laptop, not the goggles (2026-12-15)
+
+The same streams into a receiver on the laptop itself (no goggles) gave 91.3 fps (planet, 40 s).
+So the 90 fps plateau after about 10 s comes from the laptop's sender chain. Goggles at the time:
+CPUs fixed at 1.2 GHz, PMIC temp 80, DDR MR4 temp code 3 (normal range).
+ffmpeg alone with the sender's exact filter and encoder, flat out: 138.6 fps. Cause still open.
+
+## Glitch seen 2026-12-15
+
+DJI developer menu: turning auto backlight off no longer holds the panels on (they still go off
+on the face sensor). Previously it kept them on for about 7 minutes. Not caused or looked into.
+
+## Decision (owner, 2026-12-15): steady frame rate before quality, always
+
+For FPV a dip in frame rate can crash the aircraft; a dip in quality costs nothing. Every path
+holds the frame rate and lets quality give: lower bitrate, simpler encode, smaller staged file,
+never a late or skipped frame.
+
+Applied so far: the laptop's video sender decodes on the CPU and falls from 100 to 86 to 90 fps
+after about 10 s (boost clock ends; 4 of 16 Ryzen 7 5800H cores busy on a 300 Mbit/s staged
+file). Next: decode on the GPU (`h264_cuvid`, 682 fps measured on the AV1 source with `av1_cuvid`),
+and stage files at a size the sender always keeps up with.
+Done 2026-12-15: video_stream.py decodes with the named NVDEC decoder (`-c:v h264_cuvid` etc.;
+the generic `-hwaccel cuda` failed to open and fell back to the CPU unnoticed). Mandelbrot into a
+local receiver at 120 Mbit/s: 100.0 fps in every 5 s window from 10 to 45 s (CPU: 82 to 87). Unplugging the ultrawide changed nothing
+(Mandelbrot 88 fps at 120 Mbit/s with it unplugged, 86 to 90 at 80 Mbit/s before).
+
+Install note: `gsh.py push` writes files mode 600. After replacing net.sh or hdmi.sh, `chmod 755`
+them, or net mode and the HDMI button fail with "Permission denied" (happened 2026-12-15).
+
+## Milestone 2026-12-15: video files locked at 100 fps on both eyes
+
+Mandelbrot (dense fractal zoom, staged at 100 fps), 121 s, 120 Mbit/s over USB, one source
+(left controller) feeding both eyes at 1080p 100 Hz, DJI clock hidden, laptop decoding on NVDEC:
+
+| | Value |
+|---|---|
+| Laptop sent, every 5 s window after the first | 100.0 fps |
+| Goggles shown, every 5 s window | 99.0 to 100.4 fps |
+| Frames in / shown | 12074 / 12059, 0 dropped |
+| Bitrate | about 115 to 130 Mbit/s |
+
+Owner on glass: locked at 100, smoothest fractal he has seen.

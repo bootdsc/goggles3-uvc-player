@@ -30,6 +30,9 @@ int pic_load(pic_set *s, const char *path) {
         else if (!strcmp(tok, "sat")) s->sat = clampi(atoi(eq), -PIC_STEPS, PIC_STEPS);
         else if (!strcmp(tok, "wb")) { for (int i = 0; i < 3; i++) if (!strcmp(eq, wb_names[i])) s->wb = i - 1; }
         else if (!strcmp(tok, "tune")) s->tune = clampi(atoi(eq), 0, PIC_TUNE_AUTO);
+        else if (!strcmp(tok, "fps")) s->fps = atoi(eq) != 0;
+        else if (!strcmp(tok, "sbs")) s->sbs = atoi(eq) != 0;
+        else if (!strcmp(tok, "cam")) s->cam = atoi(eq) >= 100;
     }
     return 0;
 }
@@ -38,7 +41,7 @@ int pic_save(const pic_set *s, const char *path) {
     char tmp[256]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE *f = fopen(tmp, "w");
     if (!f) return -1;
-    fprintf(f, "bright=%d contrast=%d sat=%d wb=%s tune=%d\n", s->bright, s->contrast, s->sat, pic_wb_name(s->wb), s->tune);
+    fprintf(f, "bright=%d contrast=%d sat=%d wb=%s tune=%d fps=%d sbs=%d cam=%d\n", s->bright, s->contrast, s->sat, pic_wb_name(s->wb), s->tune, s->fps, s->sbs, PIC_CAM_FPS(s->cam));
     if (fclose(f)) return -1;
     return rename(tmp, path);
 }
@@ -107,6 +110,9 @@ void pic_menu_step(pic_set *s, int row, int dir) {
     else if (row == 2) s->sat = clampi(s->sat + dir, -PIC_STEPS, PIC_STEPS);
     else if (row == 3) s->wb = (s->wb + 1 + dir + 3) % 3 - 1;          // warm, neutral, cool, round
     else if (row == MENU_TUNE_ROW) s->tune = (s->tune + dir + PIC_TUNE_AUTO + 1) % (PIC_TUNE_AUTO + 1);   // off, 1..N, auto, round
+    else if (row == MENU_FPS_ROW) s->fps = !s->fps;
+    else if (row == MENU_SBS_ROW) s->sbs = !s->sbs;
+    else if (row == MENU_CAM_ROW) s->cam = !s->cam;
 }
 
 // ------------------------------------------------------------------ drawing primitives
@@ -203,7 +209,7 @@ static void text(pic_img *p, double x, double y, double u, const char *t, int Y,
 
 // ------------------------------------------------------------------ menu
 void osd_menu(pic_img *p, const pic_set *s, int row) {
-    static const char *const names[MENU_ROWS] = { "BRIGHTNESS", "CONTRAST", "SATURATION", "WHITE BALANCE", "BOOT TUNE" };
+    static const char *const names[MENU_ROWS] = { "BRIGHTNESS", "CONTRAST", "SATURATION", "WHITE BALANCE", "BOOT TUNE", "FPS COUNTER", "3D SPLIT", "CAMERA FPS" };
     const int cols = 25, lines = MENU_ROWS + 1;
     double u = p->w / 340.0, bw = cols * 6 * u, bh = (lines * 10 + 3) * u;
     double bx = (p->w - bw) / 2, by = p->h * 0.86 - bh;
@@ -213,6 +219,9 @@ void osd_menu(pic_img *p, const pic_set *s, int row) {
         char val[16], line[40];
         if (r == 3) snprintf(val, sizeof val, "%s", pic_wb_name(s->wb));
         else if (r == MENU_TUNE_ROW) snprintf(val, sizeof val, "%s", pic_tune_name(s->tune));
+        else if (r == MENU_FPS_ROW) snprintf(val, sizeof val, "%s", s->fps ? "ON" : "OFF");
+        else if (r == MENU_SBS_ROW) snprintf(val, sizeof val, "%s", s->sbs ? "ON" : "OFF");
+        else if (r == MENU_CAM_ROW) snprintf(val, sizeof val, "%d", PIC_CAM_FPS(s->cam));
         else {
             int v = r == 0 ? s->bright : r == 1 ? s->contrast : s->sat;
             snprintf(val, sizeof val, v ? "%+d" : "0", v);
@@ -220,6 +229,47 @@ void osd_menu(pic_img *p, const pic_set *s, int row) {
         snprintf(line, sizeof line, "%c %-13s %7s", r == row ? '>' : ' ', names[r], val);
         int Y = r == row ? 235 : 150;
         text(p, bx + 6 * u, by + (3 + (r + 1) * 10) * u, u, line, Y, 128, 128);
+    }
+}
+
+// ------------------------------------------------------------------ info line (top left)
+// Blend toward (Y, U, V) by a256 / 256 in [x0,x1) x [y0,y1).
+static void blend(pic_img *p, int x0, int y0, int x1, int y1, int Y, int U, int V, int a256) {
+    if (!clip(p, &x0, &y0, &x1, &y1)) return;
+    for (int j = y0; j < y1; j++) {
+        uint8_t *r = p->y + (size_t)j * p->stride;
+        for (int i = x0; i < x1; i++) r[i] = (uint8_t)(r[i] + (((Y - r[i]) * a256) >> 8));
+    }
+    for (int j = y0 / 2; j < (y1 + 1) / 2; j++) {
+        uint8_t *c = p->uv + (size_t)j * p->stride;
+        for (int i = x0 / 2; i < (x1 + 1) / 2; i++) {
+            c[2 * i] = (uint8_t)(c[2 * i] + (((U - c[2 * i]) * a256) >> 8));
+            c[2 * i + 1] = (uint8_t)(c[2 * i + 1] + (((V - c[2 * i + 1]) * a256) >> 8));
+        }
+    }
+}
+
+void osd_info(pic_img *p, const char *t, double alpha) {
+    if (alpha <= 0) return;
+    int a = alpha >= 1 ? 256 : (int)(alpha * 256);
+    double u = p->w / 640.0, x = 8 * u, y = 8 * u;      // 3 px per font dot at 1920 wide: small, still sharp
+    int n = (int)strlen(t);
+    if (a >= 256) {
+        // Fully shown (the FPS line): an opaque box and the text, writes only. In net mode -Z the
+        // picture is the decoder's own uncached buffer, where reading back is slow.
+        fill(p, rnd(x), rnd(y), rnd(x + (n * 6 + 5) * u), rnd(y + 13 * u), 16, 128, 128);
+        text(p, x + 3 * u, y + 3 * u, u, t, 173, 67, 173);
+        return;
+    }
+    // fading (the start-up line): box half dark like the menu, then the text in amber
+    blend(p, rnd(x), rnd(y), rnd(x + (n * 6 + 5) * u), rnd(y + 13 * u), 16, 128, 128, a / 2);
+    for (int i = 0; i < n; i++) {
+        const uint8_t *g = glyph(t[i]);
+        for (int r = 0; r < 7; r++)
+            for (int c = 0; c < 5; c++)
+                if (g[r] & (0x10 >> c))
+                    blend(p, rnd(x + (3 + i * 6 + c) * u), rnd(y + (3 + r) * u), rnd(x + (3 + i * 6 + c + 1) * u),
+                          rnd(y + (3 + r + 1) * u), 173, 67, 173, a);
     }
 }
 
@@ -261,6 +311,18 @@ void osd_iris(pic_img *p, double f) {
             else if (i < ia || i >= ib) { c[2 * i] = 67; c[2 * i + 1] = 173; }
         }
     }
+}
+
+// The waiting screen (hdmiin wait): drawn on an eye picture that is already dark, limited range.
+void osd_wait(pic_img *p, double t) {
+    double u = p->w / 340.0;
+    static const char *const l2 = "PLUG IN A USB CAMERA OR CAPTURE CARD", *const l3 = "UP / DOWN: SETTINGS    BACK X3: EXIT";
+    char l1[16]; int dots = (int)(t * 2) % 4;
+    snprintf(l1, sizeof l1, "NO CAMERA%.*s%*s", dots, "...", 3 - dots, "");     // width fixed: no jitter
+    double u1 = 2 * u;
+    text(p, (p->w - 12 * 6 * u1) / 2, p->h * 0.30, u1, l1, 173, 67, 173);          // amber, as the menu title
+    text(p, (p->w - (double)strlen(l2) * 6 * u) / 2, p->h * 0.44, u, l2, 235, 128, 128);
+    text(p, (p->w - (double)strlen(l3) * 6 * u) / 2, p->h * 0.52, u, l3, 150, 128, 128);
 }
 
 // ------------------------------------------------------------------ splash

@@ -41,6 +41,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <linux/input.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #include <linux/usbdevice_fs.h>
 #include <arm_neon.h>
 #include "OMX_Core.h"
@@ -330,6 +333,20 @@ typedef struct {
 } rend;
 static rend g_r[2]; static int g_nr, g_probing;
 static pthread_mutex_t r_mu = PTHREAD_MUTEX_INITIALIZER;
+// Zero copy (net -Z 1): the decoder writes into the left eye renderer's own buffers, and a
+// decoded frame goes to that renderer as it is. A decoder buffer goes back to the decoder once
+// the renderer has returned it and the right eye's copy (if any) is done: zc_ref counts both.
+#define ZC_MAX 16
+static unsigned long g_zc_probe;
+static int g_zc_half;   // zero copy 3D: the left eye shows the left half of a full side-by-side frame
+static int g_zc_want, g_zc_on, zc_n, zc_w, zc_h; static unsigned zc_stride, zc_slice;
+static int zc_pre_open(void);           // opens the decoder before the renderers (net -Z)
+static OMX_BUFFERHEADERTYPE *zc_rb[ZC_MAX], *zc_db[ZC_MAX], *zc_ret[ZC_MAX]; static int zc_ref[ZC_MAX], zc_nret;
+static void zc_release(int i) {          // caller does not hold r_mu
+    pthread_mutex_lock(&r_mu);
+    if (--zc_ref[i] == 0 && zc_nret < ZC_MAX) zc_ret[zc_nret++] = zc_db[i];
+    pthread_mutex_unlock(&r_mu);
+}
 static pthread_cond_t r_cv = PTHREAD_COND_INITIALIZER;
 
 static OMX_ERRORTYPE on_event(OMX_HANDLETYPE h, OMX_PTR app, OMX_EVENTTYPE e, OMX_U32 d1, OMX_U32 d2, OMX_PTR data) {
@@ -343,6 +360,7 @@ static OMX_ERRORTYPE on_event(OMX_HANDLETYPE h, OMX_PTR app, OMX_EVENTTYPE e, OM
 }
 static OMX_ERRORTYPE on_empty(OMX_HANDLETYPE h, OMX_PTR app, OMX_BUFFERHEADERTYPE *b) {
     (void)h; rend *r = app;
+    if (g_zc_on && r == &g_r[0] && b->pAppPrivate) { zc_release((int)(intptr_t)b->pAppPrivate - 1); return OMX_ErrorNone; }
     pthread_mutex_lock(&r_mu);
     if (r->nfree < MAXBUF) r->freeb[r->nfree++] = b;
     pthread_mutex_unlock(&r_mu);
@@ -394,12 +412,21 @@ static int rend_open(rend *r, int eye, int w, int h, int fps) {
     OMX_GetParameter(r->h, OMX_IndexParamPortDefinition, &pd);
     pd.format.video.nFrameWidth = (OMX_U32)w; pd.format.video.nFrameHeight = (OMX_U32)h;
     pd.format.video.nStride = w; pd.format.video.nSliceHeight = (OMX_U32)h;
+    if (g_zc_half && zc_n > 0 && eye == 0) { pd.format.video.nStride = (OMX_S32)zc_stride; pd.format.video.nSliceHeight = zc_slice; }
     pd.format.video.eColorFormat = OMX_COLOR_FormatYUV420SemiPlanar;
     pd.format.video.xFramerate = (OMX_U32)fps << 16;
     e = OMX_SetParameter(r->h, OMX_IndexParamPortDefinition, &pd);
     INIT(pd); pd.nPortIndex = 0; OMX_GetParameter(r->h, OMX_IndexParamPortDefinition, &pd);
+    if (zc_n > 0 && eye == 0) {                // zero copy: one renderer buffer per decoder output buffer
+        pd.nBufferCountActual = (OMX_U32)zc_n; OMX_SetParameter(r->h, OMX_IndexParamPortDefinition, &pd);
+        INIT(pd); pd.nPortIndex = 0; OMX_GetParameter(r->h, OMX_IndexParamPortDefinition, &pd);
+    }
     r->stride = pd.format.video.nStride; r->slice = (int)pd.format.video.nSliceHeight;
     r->nb = pd.nBufferCountActual > MAXBUF ? MAXBUF : (int)pd.nBufferCountActual;
+    int zc_use = zc_n > 0 && eye == 0 && w == (g_zc_half ? zc_w / 2 : zc_w) && h == zc_h && r->stride == (int)zc_stride && r->slice == (int)zc_slice && r->nb == zc_n;
+    if (zc_n > 0 && eye == 0 && !zc_use)
+        printf("zero copy: not possible (eye 0 %dx%d stride %d slice %d, %d buffers; stream %dx%d stride %u slice %u, %d buffers): copying\n",
+               w, h, r->stride, r->slice, r->nb, zc_w, zc_h, zc_stride, zc_slice, zc_n);
     if (!g_probing) printf("display eye %d: set 0x%x -> %ux%u stride %d slice %d, %d buffers of %u B\n", eye, (unsigned)e,
            (unsigned)pd.format.video.nFrameWidth, (unsigned)pd.format.video.nFrameHeight, r->stride, r->slice,
            r->nb, (unsigned)pd.nBufferSize);
@@ -407,8 +434,9 @@ static int rend_open(rend *r, int eye, int w, int h, int fps) {
     OMX_SendCommand(r->h, OMX_CommandStateSet, OMX_StateIdle, NULL);
     OMX_BUFFERHEADERTYPE *bufs[MAXBUF];
     for (int i = 0; i < r->nb; i++) {
-        e = OMX_AllocateBuffer(r->h, &bufs[i], 0, NULL, pd.nBufferSize);
-        if (e) { printf("ERROR: AllocateBuffer %d: 0x%x\n", i, (unsigned)e); return -1; }
+        e = zc_use ? OMX_UseBuffer(r->h, &bufs[i], 0, NULL, pd.nBufferSize, zc_db[i]->pBuffer)
+                   : OMX_AllocateBuffer(r->h, &bufs[i], 0, NULL, pd.nBufferSize);
+        if (e) { printf("ERROR: %s %d: 0x%x\n", zc_use ? "zero copy: renderer refused the decoder's buffer" : "AllocateBuffer", i, (unsigned)e); return -1; }
     }
     if (!wait_state(r, OMX_StateIdle, 5000)) { printf("ERROR: eye %d: no display plane (renderer error 0x%x). Something else holds it.\n", eye, (unsigned)r->error); return -1; }
     OMX_SendCommand(r->h, OMX_CommandStateSet, OMX_StateExecuting, NULL);
@@ -418,6 +446,16 @@ static int rend_open(rend *r, int eye, int w, int h, int fps) {
     if (!g_probing)
         printf("eye %d: display timing %dx%d, picture %dx%d%s\n", eye, r->tw, r->th, w, h,
                r->tw && (r->tw != w || r->th != h) ? " (MISMATCH: may not show)" : "");
+    if (zc_use) {                             // these go to the renderer only with a decoded frame in them
+        for (int i = 0; i < r->nb; i++) {
+            zc_rb[i] = bufs[i]; bufs[i]->pAppPrivate = zc_db[i]->pAppPrivate = (OMX_PTR)(intptr_t)(i + 1);
+            void *dp = zc_db[i]->pPlatformPrivate;
+            bufs[i]->pPlatformPrivate = dp;          // the display sink reads its frame descriptor from here
+        }
+        g_zc_on = 1;
+        printf("zero copy: left eye shows the decoder's own buffers (%d)\n", r->nb);
+        return 0;
+    }
     pthread_mutex_lock(&r_mu);
     for (int i = 0; i < r->nb; i++) r->freeb[r->nfree++] = bufs[i];
     pthread_mutex_unlock(&r_mu);
@@ -476,7 +514,15 @@ static int probe_sizes(int eye, int sz[2][2]) {
 // ------------------------------------------------------------------ scale to each eye
 // The video plane does not scale: a smaller picture is placed unscaled in the middle, a larger
 // one is not shown. So every picture is brought to its eye's timing size here.
-static int g_sz[2][2], g_nsz;       // the distinct eye sizes in use
+static int g_sz[2][2], g_nsz;       // the distinct eye sizes in use (in 3D: one per eye)
+// 3D split: the source holds two pictures side by side, the left half for the left eye, the right
+// half for the right. Full width halves (32:9, e.g. 3840x1080) are switched on by themselves; half
+// width halves (16:9 overall) by the menu's 3D SPLIT row, and each half is then stretched to its eye.
+static int g_stereo;
+static volatile int g_restart;      // the menu changed the 3D split: restart the player (exit 7)
+static int g_sbs_start;             // the 3D SPLIT setting this run started with
+static int g_cam_start = -1;        // camera play: the CAMERA FPS setting it asked with (-1: not a camera run,
+                                    // or -r on the command line: the row changes nothing then)
 
 // One row, 2 samples -> 3 (x1.5): a, (a+2b)/3, (2b+c)/3. w even; writes w*3/2 bytes.
 static void hrow15(const uint8_t *s, int w, uint8_t *d) {
@@ -551,6 +597,36 @@ static void scale_fit(const uint8_t *y, const uint8_t *uv, int w, int h, int sst
     }
 }
 
+// Any size to exactly pw x ph (no letterbox): the 3D halves. Doubling the width (a half-width
+// half onto an eye of the source's size) has a fast path.
+static void scale_stretch(const uint8_t *y, const uint8_t *uv, int w, int h, int sstride, uint8_t *py, uint8_t *puv, int pw, int ph) {
+    if (pw == 2 * w && ph == h) {
+        for (int j = 0; j < h; j++) {
+            const uint8_t *sr = y + (size_t)j * sstride; uint8_t *o = py + (size_t)j * pw; int i = 0;
+            for (; i + 16 <= w; i += 16) { uint8x16x2_t d; d.val[0] = d.val[1] = vld1q_u8(sr + i); vst2q_u8(o + 2 * i, d); }
+            for (; i < w; i++) o[2 * i] = o[2 * i + 1] = sr[i];
+        }
+        for (int j = 0; j < h / 2; j++) {           // U,V pairs as 16-bit units, each pair twice
+            const uint16_t *sr = (const uint16_t *)(uv + (size_t)j * sstride); uint16_t *o = (uint16_t *)(puv + (size_t)j * pw);
+            int n = w / 2, i = 0;
+            for (; i + 8 <= n; i += 8) { uint16x8x2_t d; d.val[0] = d.val[1] = vld1q_u16(sr + i); vst2q_u16(o + 2 * i, d); }
+            for (; i < n; i++) o[2 * i] = o[2 * i + 1] = sr[i];
+        }
+        return;
+    }
+    int xm[3840];
+    for (int i = 0; i < pw; i++) xm[i] = (int)((long)i * w / pw);
+    for (int j = 0; j < ph; j++) {
+        const uint8_t *sr = y + (size_t)((long)j * h / ph) * sstride; uint8_t *o = py + (size_t)j * pw;
+        for (int i = 0; i < pw; i++) o[i] = sr[xm[i]];
+    }
+    for (int i = 0; i < pw / 2; i++) xm[i] = (int)((long)i * (w / 2) / (pw / 2)) * 2;
+    for (int j = 0; j < ph / 2; j++) {
+        const uint8_t *sr = uv + (size_t)((long)j * (h / 2) / (ph / 2)) * sstride; uint8_t *o = puv + (size_t)j * pw;
+        for (int i = 0; i < pw / 2; i++) { o[2 * i] = sr[xm[i]]; o[2 * i + 1] = sr[xm[i] + 1]; }
+    }
+}
+
 // One eye-size picture made from a source picture: the source itself when the sizes match,
 // x1.5 (720p to 1080p), or the fit-and-letterbox slow path. buf holds the scaled planes.
 typedef struct { uint8_t *y, *uv; } planes;
@@ -562,6 +638,19 @@ static pic_img make_out(uint8_t *y, uint8_t *uv, int w, int h, int stride, int k
         scale15(y, stride, w, h, buf.y, pw, 0, tmp);
         scale15(uv, stride, w, h / 2, buf.uv, pw, 1, tmp);
     } else scale_fit(y, uv, w, h, stride, buf.y, buf.uv, pw, ph);
+    o.y = buf.y; o.uv = buf.uv; o.w = pw; o.h = ph; o.stride = pw;
+    return o;
+}
+// 3D: eye k's half of the source (k 0 = left half), to that eye's size.
+static pic_img make_half(uint8_t *y, uint8_t *uv, int w, int h, int stride, int k, planes buf, uint8_t *tmp) {
+    int hw = w / 2, pw = g_sz[k][0], ph = g_sz[k][1];
+    uint8_t *hy = y + (size_t)k * hw, *huv = uv + (size_t)k * hw;     // w % 4 == 0: the U,V pairs line up
+    pic_img o = { hy, huv, hw, h, stride };
+    if (pw == hw && ph == h) return o;
+    if (hw * 3 == pw * 2 && h * 3 == ph * 2) {
+        scale15(hy, stride, hw, h, buf.y, pw, 0, tmp);
+        scale15(huv, stride, hw, h / 2, buf.uv, pw, 1, tmp);
+    } else scale_stretch(hy, huv, hw, h, stride, buf.y, buf.uv, pw, ph);
     o.y = buf.y; o.uv = buf.uv; o.w = pw; o.h = ph; o.stride = pw;
     return o;
 }
@@ -578,6 +667,55 @@ static pthread_mutex_t g_pmu = PTHREAD_MUTEX_INITIALIZER;
 static pic_set g_set; static pic_lut g_lut; static unsigned g_lut_gen;
 static int g_menu_open, g_menu_row;
 static double g_splash_t0, g_splash_end;     // monotonic s; g_splash_end 0 = no splash, no iris
+
+// Info line, top left: "MJPG 1280X720 100 FPS PANEL 59HZ" for INFO_S after the feed first shows,
+// then a fade; the menu's FPS COUNTER keeps a live "100 FPS" there.
+#define INFO_S 4.0
+#define INFO_FADE_S 0.6
+static char g_info_src[48], g_info_hz[48];   // "MJPG 1280X720", "PANEL 59HZ"; empty = no info line
+static double g_info_nominal, g_info_t0;     // stream fps as negotiated; when the line first showed
+static volatile double g_fps_live;           // frames in per second, last second (0 = not yet known)
+static volatile double g_mbps_live;          // net mode: megabits received per second, last second (0 = not net)
+static unsigned long long st_bytes;          // net mode: bytes received (length headers included)
+
+// The FPS counter line. Net mode adds what the goggles measure: stream size, panel refresh,
+// megabits received per second.
+static void fps_line(char *out, size_t n, double fv) {
+    if (g_mbps_live > 0) {
+        const char *hz = strncmp(g_info_hz, "PANEL ", 6) ? g_info_hz : g_info_hz + 6;
+        char sz[24] = ""; sscanf(g_info_src, "H264 %23s", sz);
+        snprintf(out, n, "%s  %s  %.0f MBPS  %.0f FPS", sz, hz, g_mbps_live, fv);
+    } else snprintf(out, n, "%.0f FPS", fv);
+}
+
+// Panel refresh per eye from /proc/display/status ("out mode: 1280x720@59, ...").
+// Refresh of the display controllers this player draws on (eye 0 = left vop0, 1 = right vop1,
+// 2 = both). A controller we do not draw on is left out: with the left eye only (-e 0) vop0
+// feeds both panels, and vop1's own mode says nothing about what the right eye shows.
+// The rate is rounded from the exact one in /proc/display/timing ("VOP 1: CLK FPS ...", 59.912
+// shows as 60, 100.079 as 100); /proc/display/status only has the whole part (59).
+static void read_panel_hz(char *out, size_t n, int eye) {
+    int hz[2] = { 0, 0 }, k = 0; char line[256];
+    FILE *f = fopen("/proc/display/timing", "r");
+    while (f && fgets(line, sizeof line, f)) {
+        int v; long clk; double r;
+        if (sscanf(line, "VOP %d: %ld %lf", &v, &clk, &r) == 3 && v >= 0 && v < 2 && r > 1) { hz[v] = (int)(r + 0.5); if (v + 1 > k) k = v + 1; }
+    }
+    if (f) fclose(f);
+    if (!hz[0]) {                                         // no timing file: the status file's whole numbers
+        k = 0; f = fopen("/proc/display/status", "r");
+        while (f && k < 2 && fgets(line, sizeof line, f)) {
+            const char *m = strstr(line, "out mode:"); int w, h, r;
+            if (m && sscanf(m, "out mode: %dx%d@%d", &w, &h, &r) == 3) hz[k++] = r;
+        }
+        if (f) fclose(f);
+    }
+    if (eye == 2 && g_nr < 2) eye = 0;                    // the right eye did not open
+    if (!k || (eye == 1 && k < 2)) snprintf(out, n, "%s", "");
+    else if (eye != 2) snprintf(out, n, "PANEL %dHZ", hz[eye]);
+    else if (k == 1 || hz[0] == hz[1]) snprintf(out, n, "PANEL %dHZ", hz[0]);
+    else snprintf(out, n, "PANEL L %dHZ R %dHZ", hz[0], hz[1]);
+}
 
 static int open_input(const char *name) {
     for (int i = 0; i < 16; i++) {
@@ -634,6 +772,10 @@ static void *keys_thread(void *arg) {
         if (g_menu_open && now_s() - last > 4.0) {
             pthread_mutex_lock(&g_pmu); g_menu_open = 0; pthread_mutex_unlock(&g_pmu);
             if (dirty) { save_picture(); dirty = 0; }
+            pthread_mutex_lock(&g_pmu); int sbs = g_set.sbs; pthread_mutex_unlock(&g_pmu);
+            if (sbs != g_sbs_start && !g_restart) { printf("3D split %s: restart\n", sbs ? "on" : "off"); g_restart = 1; }
+            pthread_mutex_lock(&g_pmu); int cam = g_set.cam; pthread_mutex_unlock(&g_pmu);
+            if (g_cam_start >= 0 && cam != g_cam_start && !g_restart) { printf("camera fps %d: restart\n", PIC_CAM_FPS(cam)); g_restart = 1; }
         }
     }
     if (dirty) save_picture();
@@ -717,22 +859,58 @@ static void yuy2_to_nv12(const uint8_t *s, int w, int h, uint8_t *y, uint8_t *uv
 typedef struct { planes buf[2]; uint8_t *tmp; pic_lut lut; unsigned gen; } comp_ctx;
 static void comp_init(comp_ctx *c, int w, int h) {
     memset(c, 0, sizeof *c); c->gen = ~0u; c->tmp = malloc(3840 + 64);
-    for (int k = 0; k < g_nsz; k++) if (g_sz[k][0] != w || g_sz[k][1] != h) c->buf[k] = alloc_planes(k);
+    for (int k = 0; k < g_nsz; k++) if (g_stereo || g_sz[k][0] != w || g_sz[k][1] != h) c->buf[k] = alloc_planes(k);
 }
+// What the overlays show at time t: menu row (-1 closed), info text and its alpha.
+static void osd_params(double t, pic_set *ms, int *mrow, char *info, size_t n, double *info_a) {
+    pthread_mutex_lock(&g_pmu);
+    *ms = g_set; *mrow = g_menu_open ? g_menu_row : -1;
+    if (g_info_src[0] && g_info_t0 == 0 && (g_splash_end == 0 || t >= g_splash_end + IRIS_S)) g_info_t0 = t;
+    double info_t = g_info_t0 > 0 ? t - g_info_t0 : -1;
+    pthread_mutex_unlock(&g_pmu);
+    info[0] = 0; *info_a = 0;
+    double fl = g_fps_live, fv = fl > 0 ? fl : g_info_nominal;
+    if (info_t >= 0 && info_t < INFO_S + INFO_FADE_S) {
+        snprintf(info, n, "%s %.0f FPS %s", g_info_src, fv, g_info_hz);
+        *info_a = info_t < INFO_S ? 1 : 1 - (info_t - INFO_S) / INFO_FADE_S;
+    } else if (ms->fps && info_t >= 0) { fps_line(info, n, fv); *info_a = 1; }
+}
+
+// Zero copy (net -Z): menu and info line drawn straight into the decoder's frame (uncached,
+// but only the boxes are touched). The right eye copies that frame, so it carries them too.
+static void osd_zc(pic_img *p, double t) {
+    pic_set ms; int mrow; char info[96]; double info_a;
+    osd_params(t, &ms, &mrow, info, sizeof info, &info_a);
+    if (mrow >= 0) osd_menu(p, &ms, mrow);
+    if (info[0]) osd_info(p, info, info_a);
+}
+
 static void compose(comp_ctx *c, uint8_t *y, uint8_t *uv, int w, int h, int stride, double t, pic_img out[2]) {
     pthread_mutex_lock(&g_pmu);
     if (c->gen != g_lut_gen) { c->lut = g_lut; c->gen = g_lut_gen; }
     pic_set ms = g_set; int mrow = g_menu_open ? g_menu_row : -1;
+    if (g_info_src[0] && g_info_t0 == 0 && (g_splash_end == 0 || t >= g_splash_end + IRIS_S)) g_info_t0 = t;
+    double info_t = g_info_t0 > 0 ? t - g_info_t0 : -1;
     pthread_mutex_unlock(&g_pmu);
+    char info[96] = ""; double info_a = 0;
+    double fl = g_fps_live, fv = fl > 0 ? fl : g_info_nominal;
+    if (info_t >= 0 && info_t < INFO_S + INFO_FADE_S) {
+        snprintf(info, sizeof info, "%s %.0f FPS %s", g_info_src, fv, g_info_hz);
+        info_a = info_t < INFO_S ? 1 : 1 - (info_t - INFO_S) / INFO_FADE_S;
+    } else if (ms.fps && info_t >= 0) { fps_line(info, sizeof info, fv); info_a = 1; }
     // Colour first, at source size (decoder planes are the caller's own: in place is safe).
-    pic_apply(&c->lut, y, uv, w, h, stride);
+    // Not in zero copy: the left eye shows the decoder's frame untouched, so the right matches it.
+    if (!g_zc_on) pic_apply(&c->lut, y, uv, w, h, stride);
     // Every eye size from the corrected source before drawing on any of them: a direct picture
     // IS the source, and the menu drawn on it must not reach the scaled one.
-    for (int k = 0; k < g_nsz; k++) out[k] = make_out(y, uv, w, h, stride, k, c->buf[k], c->tmp);
+    for (int k = 0; k < g_nsz; k++)
+        out[k] = g_stereo && !g_zc_half ? make_half(y, uv, w, h, stride, k, c->buf[k], c->tmp) : make_out(y, uv, w, h, stride, k, c->buf[k], c->tmp);
     double ti = t - g_splash_end;
+    if (g_zc_on) return;                         // overlays are already in the frame (osd_zc)
     for (int k = 0; k < g_nsz; k++) {
         if (g_splash_end > 0 && ti < IRIS_S) osd_iris(&out[k], ti / IRIS_S);
         if (mrow >= 0) osd_menu(&out[k], &ms, mrow);
+        if (info[0]) osd_info(&out[k], info, info_a);
     }
 }
 
@@ -784,6 +962,53 @@ static int demo(double secs, int fps) {
     }
     printf("demo: %lu pictures in %.1f s, display busy %lu, colour + scaling + overlay %.1f ms per picture\n",
            n, now_s() - t0, st_busy, n ? comp_s * 1e3 / (double)n : 0.0);
+    return rc;
+}
+
+// A USB video class interface on the bus (the same test as hdmi.sh's have_card).
+static int have_card(void) {
+    DIR *d = opendir("/sys/bus/usb/devices");
+    if (!d) return 0;
+    int found = 0; struct dirent *e;
+    while (!found && (e = readdir(d))) {
+        char p[300], v[8] = ""; snprintf(p, sizeof p, "/sys/bus/usb/devices/%s/bInterfaceClass", e->d_name);
+        FILE *f = fopen(p, "r");
+        if (f) { if (fgets(v, sizeof v, f) && !strncmp(v, "0e", 2)) found = 1; fclose(f); }
+    }
+    closedir(d);
+    return found;
+}
+
+// hdmiin wait: no camera yet. A dark screen saying what to do, the menu working (settings are
+// saved as in play). Leaves with 8 when a camera appears (hdmi.sh then starts the player), 3 after
+// max_s with none, 7 on a timing change, 0 on a signal (HDMI mode off).
+static int wait_card(double max_s) {
+    const int w = 1280, h = 720;
+    uint8_t *y = malloc((size_t)w * h), *uv = malloc((size_t)w * h / 2);
+    memset(y, 0, (size_t)w * h); memset(uv, 128, (size_t)w * h / 2);    // full range black
+    comp_ctx cx; comp_init(&cx, w, h);
+    double t0 = now_s(), t_chk = t0, t_tim = t0; int rc = 3;
+    while (!g_stop && now_s() - t0 < max_s) {
+        double t = now_s();
+        if (t - t_chk >= 0.5) { t_chk = t; if (have_card()) { rc = 8; break; } }
+        if (t < g_splash_end) { usleep(20000); continue; }
+        pic_img out[2];
+        compose(&cx, y, uv, w, h, w, t, out);
+        for (int k = 0; k < g_nsz; k++) osd_wait(&out[k], t - t0);
+        for (int i = 0; i < g_nr; i++) rend_show(&g_r[i], &out[g_r[i].si]);
+        if (t - t_tim >= 1.0) {
+            t_tim = t;
+            for (int i = 0; i < g_nr; i++) {
+                int tw, th;
+                if (g_r[i].tw && !get_out_size(&g_r[i], &tw, &th) && tw > 0 && th > 0 && (tw != g_r[i].tw || th != g_r[i].th)) rc = 7;
+            }
+            if (rc == 7) break;
+        }
+        double s = t + 1.0 / 30 - now_s();
+        if (s > 0) usleep((useconds_t)(s * 1e6));
+    }
+    if (g_stop && rc == 3) rc = 0;
+    free(y); free(uv);
     return rc;
 }
 
@@ -875,6 +1100,7 @@ static int capture(uvc_dev *u, const uvc_stream *s, int quiet_stats) {
         if (ioctl(u->fd, USBDEVFS_SUBMITURB, urb[i]) < 0) { printf("ERROR: submit urb: %s\n", strerror(errno)); return 4; }
     }
     double t_stat = now_s(), t_last_frame = t_stat, t_timing = t_stat; unsigned long last_frames = 0, last_shown = 0;
+    double t_fps = t_stat; unsigned long fps_frames = 0;
     int rc = 0;
     while (!g_stop) {
         struct pollfd pf = { .fd = u->fd, .events = POLLOUT };
@@ -907,9 +1133,15 @@ static int capture(uvc_dev *u, const uvc_stream *s, int quiet_stats) {
                     rc = 7;
                 }
             }
+            if (g_restart) rc = 7;
             if (rc) break;
         }
         if (st_frames != last_frames) t_last_frame = t;
+        if (t - t_fps >= 1.0) {                          // the info line's live rate
+            unsigned long fr = st_frames;
+            g_fps_live = (fr - fps_frames) / (t - t_fps);
+            fps_frames = fr; t_fps = t;
+        }
         if (t - t_stat >= 5.0) {
             unsigned long fr = st_frames, sh = st_shown;
             if (!quiet_stats)
@@ -1209,6 +1441,7 @@ static int display_start(int eye, int ow, int oh, int rfps, int splash, int rang
     printf("duss_hal_initialize %d\n", hal_init_once());
     OMX_ERRORTYPE e = OMX_Init();
     if (e) { printf("ERROR: OMX_Init 0x%x\n", (unsigned)e); return 5; }
+    if (g_zc_want && (!g_stereo || g_zc_half) && zc_pre_open()) return 5;
     for (int i = 0; i < (eye == 2 ? 2 : 1); i++) {
         int ev = eye == 2 ? i : eye;
         if (rend_open(&g_r[i], ev, sz[ev][0], sz[ev][1], rfps)) {
@@ -1222,6 +1455,10 @@ static int display_start(int eye, int ow, int oh, int rfps, int splash, int rang
         while (k < g_nsz && (g_sz[k][0] != g_r[i].pw || g_sz[k][1] != g_r[i].ph)) k++;
         if (k == g_nsz) { g_sz[k][0] = g_r[i].pw; g_sz[k][1] = g_r[i].ph; g_nsz++; }
         g_r[i].si = k;
+    }
+    if (g_stereo) {                                 // a picture of its own per eye, even at equal sizes
+        for (int i = 0; i < g_nr; i++) { g_sz[i][0] = g_r[i].pw; g_sz[i][1] = g_r[i].ph; g_r[i].si = i; }
+        g_nsz = g_nr;
     }
     pic_defaults(&g_set); g_set.range = range;
     int have = pic_load(&g_set, PIC_FILE) == 0;
@@ -1257,9 +1494,393 @@ static void display_stop(int restore) {
     }
 }
 
+// ------------------------------------------------------------------ net: H.264 over TCP, hardware decode
+// The laptop stream (tools/stream.py): one TCP connection, each frame a u32 little-endian length
+// then one H.264 access unit (Annex B). Decoded by the VC8000D through DJI's OMX component
+// (probe hwdec/hwdec.c: 1080p60 at a median 4.5 ms a frame, up to 285 frames/s), then the same
+// colour, 3D split, menu and info line as play. A new sender starts its stream with a key frame.
+#define HD_MAXB 16
+#define HD_NIN 6
+#define HD_NOUT 8
+static double st_comp_s, st_copy_s;
+static unsigned long st_late;
+static pthread_mutex_t hd_mu = PTHREAD_MUTEX_INITIALIZER;
+static OMX_BUFFERHEADERTYPE *hd_infree[HD_MAXB], *hd_outq[HD_MAXB]; static int hd_nin, hd_nout;
+static volatile int hd_state, hd_err, hd_psc;
+static OMX_ERRORTYPE hd_ev(OMX_HANDLETYPE h, OMX_PTR a, OMX_EVENTTYPE e, OMX_U32 d1, OMX_U32 d2, OMX_PTR p) {
+    (void)h; (void)a; (void)p;
+    pthread_mutex_lock(&hd_mu);
+    if (e == OMX_EventCmdComplete && d1 == OMX_CommandStateSet) hd_state = (int)d2;
+    if (e == OMX_EventError && d1 != (OMX_U32)OMX_ErrorHardware) hd_err = (int)d1;
+    if (e == OMX_EventPortSettingsChanged) hd_psc++;
+    pthread_mutex_unlock(&hd_mu);
+    return OMX_ErrorNone;
+}
+static OMX_ERRORTYPE hd_ebd(OMX_HANDLETYPE h, OMX_PTR a, OMX_BUFFERHEADERTYPE *b) {
+    (void)h; (void)a; pthread_mutex_lock(&hd_mu); if (hd_nin < HD_MAXB) hd_infree[hd_nin++] = b; pthread_mutex_unlock(&hd_mu); return OMX_ErrorNone;
+}
+static OMX_ERRORTYPE hd_fbd(OMX_HANDLETYPE h, OMX_PTR a, OMX_BUFFERHEADERTYPE *b) {
+    (void)h; (void)a; pthread_mutex_lock(&hd_mu); if (hd_nout < HD_MAXB) hd_outq[hd_nout++] = b; pthread_mutex_unlock(&hd_mu); return OMX_ErrorNone;
+}
+static OMX_CALLBACKTYPE hd_cb = { hd_ev, hd_ebd, hd_fbd };
+static int hd_wait(int st, int ms) {
+    for (int i = 0; i < ms / 2; i++) { if (hd_state == st) return 1; if (hd_err) return 0; usleep(2000); }
+    return hd_state == st;
+}
+typedef struct { OMX_HANDLETYPE h; OMX_BUFFERHEADERTYPE *bi[HD_MAXB], *bo[HD_MAXB]; int ni, no; unsigned stride, slice, insize; } hwdec;
+static int hd_open(hwdec *d, int w, int h) {
+    memset(d, 0, sizeof *d);
+    OMX_ERRORTYPE r = OMX_GetHandle(&d->h, (OMX_STRING)"OMX.dji.video_decoder.avc.vc8000d", NULL, &hd_cb);
+    if (r || !d->h) { printf("ERROR: hardware decoder: GetHandle 0x%x\n", (unsigned)r); return -1; }
+    OMX_PARAM_PORTDEFINITIONTYPE p; INIT(p); p.nPortIndex = 0; OMX_GetParameter(d->h, OMX_IndexParamPortDefinition, &p);
+    p.format.video.nFrameWidth = w; p.format.video.nFrameHeight = h; p.format.video.eCompressionFormat = OMX_VIDEO_CodingAVC;
+    OMX_SetParameter(d->h, OMX_IndexParamPortDefinition, &p);
+    INIT(p); p.nPortIndex = 1; OMX_GetParameter(d->h, OMX_IndexParamPortDefinition, &p);
+    p.format.video.nFrameWidth = w; p.format.video.nFrameHeight = h; p.format.video.eColorFormat = OMX_COLOR_FormatYUV420SemiPlanar;
+    OMX_SetParameter(d->h, OMX_IndexParamPortDefinition, &p);
+    OMX_PARAM_PORTDEFINITIONTYPE p0, p1; INIT(p0); p0.nPortIndex = 0; OMX_GetParameter(d->h, OMX_IndexParamPortDefinition, &p0);
+    INIT(p1); p1.nPortIndex = 1; OMX_GetParameter(d->h, OMX_IndexParamPortDefinition, &p1);
+    d->stride = p1.format.video.nStride; d->slice = p1.format.video.nSliceHeight; d->insize = p0.nBufferSize;
+    if ((int)p1.format.video.nFrameWidth != w || (int)p1.format.video.nFrameHeight != h || d->stride < (unsigned)w || d->slice < (unsigned)h) {
+        printf("ERROR: hardware decoder took %ux%u stride %u slice %u for %dx%d\n", (unsigned)p1.format.video.nFrameWidth,
+               (unsigned)p1.format.video.nFrameHeight, d->stride, d->slice, w, h);
+        return -1;
+    }
+    // More buffers than the component's 3: a stream with no bitstream_restriction makes the
+    // decoder keep the level's full DPB (4 frames at 1080p) and with 3 output buffers it stalls.
+    if (p0.nBufferCountActual < HD_NIN) { p0.nBufferCountActual = HD_NIN; OMX_SetParameter(d->h, OMX_IndexParamPortDefinition, &p0); }
+    if (p1.nBufferCountActual < HD_NOUT) { p1.nBufferCountActual = HD_NOUT; OMX_SetParameter(d->h, OMX_IndexParamPortDefinition, &p1); }
+    OMX_GetParameter(d->h, OMX_IndexParamPortDefinition, &p0); OMX_GetParameter(d->h, OMX_IndexParamPortDefinition, &p1);
+    int nbi = (int)p0.nBufferCountActual, nbo = (int)p1.nBufferCountActual; if (nbi > HD_MAXB) nbi = HD_MAXB; if (nbo > HD_MAXB) nbo = HD_MAXB;
+    OMX_SendCommand(d->h, OMX_CommandStateSet, OMX_StateIdle, NULL);
+    for (int i = 0; i < nbi; i++) { if (OMX_AllocateBuffer(d->h, &d->bi[i], 0, NULL, p0.nBufferSize)) break; d->ni++; }
+    for (int i = 0; i < nbo; i++) { if (OMX_AllocateBuffer(d->h, &d->bo[i], 1, NULL, p1.nBufferSize)) break; d->no++; }
+    if (!hd_wait(OMX_StateIdle, 8000)) { printf("ERROR: hardware decoder: no Idle (0x%x)\n", (unsigned)hd_err); return -1; }
+    OMX_SendCommand(d->h, OMX_CommandStateSet, OMX_StateExecuting, NULL);
+    if (!hd_wait(OMX_StateExecuting, 8000)) { printf("ERROR: hardware decoder: no Executing (0x%x)\n", (unsigned)hd_err); return -1; }
+    for (int i = 0; i < d->no; i++) OMX_FillThisBuffer(d->h, d->bo[i]);
+    pthread_mutex_lock(&hd_mu); for (int i = 0; i < d->ni; i++) hd_infree[hd_nin++] = d->bi[i]; pthread_mutex_unlock(&hd_mu);
+    printf("hardware decoder: H.264 %dx%d, in %d x %u B, out %d, stride %u slice %u\n", w, h, d->ni, d->insize, d->no, d->stride, d->slice);
+    return 0;
+}
+static void hd_close(hwdec *d) {
+    if (!d->h) return;
+    OMX_SendCommand(d->h, OMX_CommandStateSet, OMX_StateIdle, NULL); hd_wait(OMX_StateIdle, 3000);
+    OMX_SendCommand(d->h, OMX_CommandStateSet, OMX_StateLoaded, NULL);
+    for (int i = 0; i < d->ni; i++) OMX_FreeBuffer(d->h, 0, d->bi[i]);
+    for (int i = 0; i < d->no; i++) OMX_FreeBuffer(d->h, 1, d->bo[i]);
+    hd_wait(OMX_StateLoaded, 3000);
+    OMX_FreeHandle(d->h); d->h = NULL;
+}
+
+static double hd_tin[64];             // feed time per frame number (mod 64): decode time
+// Every decoded picture waiting: compose and show it, give the buffer back.
+// Copy rows of an uncached frame in parallel: each core's reads wait on memory, so four
+// cores copy close to four times faster than one.
+typedef struct { const uint8_t *src; uint8_t *dst; int stride, ds, w, r0, r1; } cp_job;   // ds: the stage's own stride
+static void *cp_rows(void *a) {
+    cp_job *j = a;
+    for (int r = j->r0; r < j->r1; r++) memcpy(j->dst + (size_t)r * j->ds, j->src + (size_t)r * j->stride, (size_t)j->w);
+    return NULL;
+}
+#define CP_THR 4
+static void copy_frame(uint8_t *dst, int ds, const uint8_t *y, const uint8_t *uv, int stride, int w, int h) {
+    // rows 0..h-1 are Y, h..h+h/2-1 are UV (stored right after Y in dst)
+    cp_job j[CP_THR * 2]; pthread_t t[CP_THR * 2]; int n = 0, rows = h, urows = h / 2;
+    for (int k = 0; k < CP_THR; k++) {
+        j[n] = (cp_job){ y, dst, stride, ds, w, rows * k / CP_THR, rows * (k + 1) / CP_THR }; n++;
+        j[n] = (cp_job){ uv, dst + (size_t)ds * h, stride, ds, w, urows * k / CP_THR, urows * (k + 1) / CP_THR }; n++;
+    }
+    for (int k = 1; k < CP_THR; k++) { pthread_create(&t[2 * k], NULL, cp_rows, &j[2 * k]); pthread_create(&t[2 * k + 1], NULL, cp_rows, &j[2 * k + 1]); }
+    cp_rows(&j[0]); cp_rows(&j[1]);
+    for (int k = 1; k < CP_THR; k++) { pthread_join(t[2 * k], NULL); pthread_join(t[2 * k + 1], NULL); }
+}
+
+// Net mode pipeline: the main loop reads TCP and feeds the decoder; the copy thread takes
+// decoded frames, copies them out of uncached decoder memory into a stage slot and gives the
+// buffer straight back; the show thread composes a stage slot and shows it. A frame copies
+// while the one before it composes. If the show thread falls behind, the oldest waiting
+// frame is replaced (counted as "display busy").
+#define ND_SLOTS 3
+typedef struct {
+    hwdec *d; comp_ctx *cx; int w, h, ss;     // ss: stride of the stage slots
+    uint8_t *slot[ND_SLOTS]; int st[ND_SLOTS]; unsigned long seq[ND_SLOTS]; double ts[ND_SLOTS];   // st: 0 free, 1 ready, 2 showing
+    unsigned long nseq; volatile int run;
+    int rc_idx; double rc_t;                   // zero copy: decoder buffer waiting for the right eye copier (-1 none)
+    pthread_mutex_t mu; pthread_cond_t cv;
+} netpipe;
+
+static void *nd_copy(void *arg) {
+    netpipe *np = arg; hwdec *d = np->d; int w = np->w, h = np->h;
+    while (np->run) {
+        if (g_zc_on) {                                   // buffers the renderer (and right eye) are done with
+            OMX_BUFFERHEADERTYPE *back[ZC_MAX]; int nb;
+            pthread_mutex_lock(&r_mu); nb = zc_nret; memcpy(back, zc_ret, (size_t)nb * sizeof back[0]); zc_nret = 0; pthread_mutex_unlock(&r_mu);
+            for (int i = 0; i < nb; i++) { back[i]->nFilledLen = 0; back[i]->nOffset = 0; OMX_FillThisBuffer(d->h, back[i]); }
+        }
+        OMX_BUFFERHEADERTYPE *ob = NULL, *old[HD_MAXB]; int nold = 0;
+        pthread_mutex_lock(&hd_mu);
+        // Only the newest decoded frame is worth copying: older ones go straight back, so a
+        // slow moment never turns into a queue (lag) behind the decoder.
+        if (hd_nout > 0) { nold = hd_nout - 1; memcpy(old, hd_outq, (size_t)nold * sizeof old[0]); ob = hd_outq[nold]; hd_nout = 0; }
+        pthread_mutex_unlock(&hd_mu);
+        for (int i = 0; i < nold; i++) {
+            if (old[i]->nFilledLen) { st_decoded++; st_late++; st_dec_s += now_s() - hd_tin[(unsigned long)old[i]->nTimeStamp & 63]; }
+            old[i]->nFilledLen = 0; old[i]->nOffset = 0; OMX_FillThisBuffer(d->h, old[i]);
+        }
+        if (!ob) { usleep(500); continue; }
+        if (ob->nFilledLen) {
+            double t = now_s();
+            st_dec_s += t - hd_tin[(unsigned long)ob->nTimeStamp & 63]; st_decoded++;
+            if (t < g_splash_end) st_splashdrop++;
+            else if (!g_stop && g_zc_on) {
+                int zi = (int)(intptr_t)ob->pAppPrivate - 1;
+                OMX_BUFFERHEADERTYPE *rb = zc_rb[zi];
+                pthread_mutex_lock(&r_mu); zc_ref[zi] = 1; pthread_mutex_unlock(&r_mu);
+                int ew = g_zc_half ? w / 2 : w;
+                pic_img L = { ob->pBuffer, ob->pBuffer + (size_t)d->stride * d->slice, ew, h, (int)d->stride };
+                if (g_zc_probe && ++g_zc_probe % 30 == 0) {      // overlay left in the decoder's reference frames?
+                    int mx = 0;
+                    for (int yy = 34; yy < 108; yy += 2) for (int xx = 34; xx < 600; xx += 2) { int v = ob->pBuffer[(size_t)yy * d->stride + xx]; if (v > mx) mx = v; }
+                    printf("zc probe: t %.1f s after splash, max Y under the info line before drawing: %d\n", t - g_splash_end, mx);
+                }
+                osd_zc(&L, t);
+                if (g_zc_half) { pic_img R = { L.y + ew, L.uv + ew, ew, h, L.stride }; osd_zc(&R, t); }
+                // right eye: handed to the right eye copier if it is free, else this frame skips it
+                if (g_nr > 1) {
+                    pthread_mutex_lock(&np->mu);
+                    if (np->rc_idx < 0) { pthread_mutex_lock(&r_mu); zc_ref[zi]++; pthread_mutex_unlock(&r_mu); np->rc_idx = zi; np->rc_t = t; pthread_cond_broadcast(&np->cv); }
+                    pthread_mutex_unlock(&np->mu);
+                }
+                rb->nOffset = 0; rb->nFilledLen = (OMX_U32)((size_t)d->stride * d->slice * 3 / 2); rb->nFlags = 0;
+                rb->nTimeStamp = (OMX_TICKS)(t * 1e6);
+                pthread_mutex_lock(&g_r[0].omx_mu);
+                OMX_ERRORTYPE e = OMX_EmptyThisBuffer(g_r[0].h, rb);
+                pthread_mutex_unlock(&g_r[0].omx_mu);
+                if (e) { st_busy++; zc_release(zi); } else st_shown++;
+                continue;                                     // goes back to the decoder through zc_ret
+            }
+            else if (!g_stop) {
+                pthread_mutex_lock(&np->mu);
+                int k = -1;
+                for (int i = 0; i < ND_SLOTS; i++) if (np->st[i] == 0) { k = i; break; }
+                if (k < 0) {                                  // all busy: replace the oldest waiting frame
+                    for (int i = 0; i < ND_SLOTS; i++) if (np->st[i] == 1 && (k < 0 || np->seq[i] < np->seq[k])) k = i;
+                    st_busy++;
+                }
+                if (k >= 0) np->st[k] = 3;                    // 3: being copied into
+                pthread_mutex_unlock(&np->mu);
+                if (k >= 0) {
+                    uint8_t *y = ob->pBuffer + ob->nOffset, *uv = y + (size_t)d->stride * d->slice;
+                    copy_frame(np->slot[k], np->ss, y, uv, (int)d->stride, w, h);
+                    st_copy_s += now_s() - t;
+                    pthread_mutex_lock(&np->mu);
+                    np->st[k] = 1; np->seq[k] = ++np->nseq; np->ts[k] = t;
+                    pthread_cond_broadcast(&np->cv);
+                    pthread_mutex_unlock(&np->mu);
+                }
+            }
+        }
+        ob->nFilledLen = 0; ob->nOffset = 0;
+        OMX_FillThisBuffer(d->h, ob);
+    }
+    return NULL;
+}
+
+static void *nd_rcopy(void *arg) {                   // zero copy: copies frames for the right eye
+    netpipe *np = arg; hwdec *d = np->d; int w = np->w, h = np->h;
+    pthread_mutex_lock(&np->mu);
+    while (np->run) {
+        if (np->rc_idx < 0) { pthread_cond_wait(&np->cv, &np->mu); continue; }
+        int zi = np->rc_idx; double t = np->rc_t;
+        int k = -1;
+        for (int i = 0; i < ND_SLOTS; i++) if (np->st[i] == 0) { k = i; break; }
+        if (k < 0) for (int i = 0; i < ND_SLOTS; i++) if (np->st[i] == 1 && (k < 0 || np->seq[i] < np->seq[k])) k = i;
+        if (k >= 0) np->st[k] = 3;
+        pthread_mutex_unlock(&np->mu);
+        if (k >= 0) {
+            uint8_t *y = zc_db[zi]->pBuffer, *uv = y + (size_t)d->stride * d->slice;
+            int ew = g_zc_half ? w / 2 : w;
+            if (g_zc_half) { y += ew; uv += ew; }
+            copy_frame(np->slot[k], np->ss, y, uv, (int)d->stride, ew, h);
+            st_copy_s += now_s() - t;
+        }
+        zc_release(zi);
+        pthread_mutex_lock(&np->mu);
+        np->rc_idx = -1;
+        if (k >= 0) { np->st[k] = 1; np->seq[k] = ++np->nseq; np->ts[k] = t; pthread_cond_broadcast(&np->cv); }
+    }
+    pthread_mutex_unlock(&np->mu);
+    return NULL;
+}
+
+static void *nd_show(void *arg) {
+    netpipe *np = arg; int w = np->w, h = np->h, stride = np->ss;
+    pthread_mutex_lock(&np->mu);
+    while (np->run) {
+        int k = -1;
+        for (int i = 0; i < ND_SLOTS; i++) if (np->st[i] == 1 && (k < 0 || np->seq[i] < np->seq[k])) k = i;
+        if (k < 0) { pthread_cond_wait(&np->cv, &np->mu); continue; }
+        np->st[k] = 2;
+        int zc = g_zc_on;
+        pthread_mutex_unlock(&np->mu);
+        double t = now_s();
+        uint8_t *y = np->slot[k], *uv = y + (size_t)stride * h;
+        pic_img out[2];
+        compose(np->cx, y, uv, g_zc_half ? w / 2 : w, h, stride, t, out);
+        for (int i = zc ? 1 : 0; i < g_nr; i++) rend_show(&g_r[i], &out[g_r[i].si]);
+        st_comp_s += now_s() - t;
+        if (!zc) st_shown++;
+        pthread_mutex_lock(&np->mu);
+        np->st[k] = 0;
+    }
+    pthread_mutex_unlock(&np->mu);
+    return NULL;
+}
+
+static hwdec g_hd; static int g_hd_ready;
+static int zc_pre_open(void) {
+    if (hd_open(&g_hd, zc_w, zc_h)) { hd_close(&g_hd); return -1; }
+    g_hd_ready = 1;
+    zc_n = g_hd.no > ZC_MAX ? ZC_MAX : g_hd.no; zc_stride = g_hd.stride; zc_slice = g_hd.slice;
+    for (int i = 0; i < zc_n; i++) zc_db[i] = g_hd.bo[i];
+    return 0;
+}
+
+// Copy one Annex B access unit into dst, leaving out an SPS or PPS that is byte for byte the
+// one already sent: the decoder keeps them, and on every repeat it logs "Same PPS ID with
+// different content", which DJI's logger copies to /blackbox (flash). Returns the length.
+static uint8_t ps_last[2][256]; static size_t ps_len[2];
+static size_t au_copy(uint8_t *dst, const uint8_t *au, size_t n) {
+    size_t o = 0, i = 0;
+    while (i < n) {
+        size_t sc = i;                                   // this NAL, start code included: [sc, e)
+        while (i + 2 < n && !(au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1)) i++;
+        if (i + 2 >= n) { memcpy(dst + o, au + sc, n - sc); return o + n - sc; }
+        size_t b = i + 3, e = b;
+        while (e + 2 < n && !(au[e] == 0 && au[e + 1] == 0 && (au[e + 2] == 1 || (au[e + 2] == 0 && e + 3 < n && au[e + 3] == 1)))) e++;
+        if (e + 2 >= n) e = n;
+        int t = au[b] & 31, k = t == 7 ? 0 : t == 8 ? 1 : -1;
+        size_t len = e - b;
+        if (k >= 0 && len == ps_len[k] && !memcmp(ps_last[k], au + b, len)) { i = e; continue; }
+        if (k >= 0 && len <= sizeof ps_last[k]) { memcpy(ps_last[k], au + b, len); ps_len[k] = len; }
+        memcpy(dst + o, au + sc, e - sc); o += e - sc; i = e;
+    }
+    return o;
+}
+
+// MemAvailable in MB (-1 if unknown). The goggles have 459 MB and no swap: DJI's own services
+// need the rest, so the player stops itself before it starves them.
+static int mem_avail_mb(void) {
+    FILE *f = fopen("/proc/meminfo", "r"); char l[128]; int mb = -1;
+    if (!f) return -1;
+    while (fgets(l, sizeof l, f)) if (!strncmp(l, "MemAvailable:", 13)) { mb = atoi(l + 13) / 1024; break; }
+    fclose(f);
+    return mb;
+}
+#define MEM_STOP_MB 10
+
+static int net_play(int port, int w, int h) {
+    hwdec d;
+    if (g_hd_ready) d = g_hd;
+    else if (hd_open(&d, w, h)) { hd_close(&d); return 5; }
+    int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), one = 1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in sa; memset(&sa, 0, sizeof sa); sa.sin_family = AF_INET; sa.sin_port = htons((uint16_t)port); sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (ls < 0 || bind(ls, (struct sockaddr *)&sa, sizeof sa) || listen(ls, 1)) { printf("ERROR: TCP %d: %s\n", port, strerror(errno)); hd_close(&d); return 4; }
+    printf("net: waiting for the sender on TCP %d (H.264 %dx%d)\n", port, w, h);
+    comp_ctx cx; comp_init(&cx, w, h);
+    uint8_t *au = malloc(d.insize), hdr[4];
+    netpipe np; memset(&np, 0, sizeof np);
+    np.d = &d; np.cx = &cx; np.w = w; np.h = h; np.run = 1; np.rc_idx = -1;
+    pthread_mutex_init(&np.mu, NULL); pthread_cond_init(&np.cv, NULL);
+    np.ss = g_zc_half ? ((w / 2 + 63) & ~63) : (int)d.stride;     // 3D zero copy: only the right half is staged
+    for (int i = 0; i < ND_SLOTS; i++) np.slot[i] = aligned_alloc(64, (size_t)np.ss * h * 3 / 2 + 64);
+    pthread_t th_copy, th_show, th_rcopy;
+    pthread_create(&th_copy, NULL, nd_copy, &np); pthread_create(&th_show, NULL, nd_show, &np);
+    if (g_zc_on) pthread_create(&th_rcopy, NULL, nd_rcopy, &np);
+    int cs = -1, hn = 0, rc = 0, mem_now = mem_avail_mb(), mem_low = 0; uint32_t need = 0, have = 0; unsigned long fed = 0;
+    printf("net: RAM free %d MB at start\n", mem_now);
+    double t_stat = now_s(), t_fps = t_stat, t_timing = t_stat; unsigned long last_frames = 0, last_shown = 0, fps_frames = 0;
+    unsigned long long fps_bytes = 0;
+    while (!g_stop) {
+        struct pollfd pf = { cs >= 0 ? cs : ls, POLLIN, 0 };
+        if (poll(&pf, 1, 2) > 0) {
+            if (cs < 0) {
+                cs = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
+                if (cs >= 0) { setsockopt(cs, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); hn = 0; have = need = 0; ps_len[0] = ps_len[1] = 0; printf("net: sender connected\n"); }
+            } else {
+                ssize_t n = hn < 4 ? read(cs, hdr + hn, (size_t)(4 - hn)) : read(cs, au + have, need - have);
+                int drop = n <= 0;
+                if (!drop && hn < 4) {
+                    hn += (int)n;
+                    if (hn == 4) {
+                        need = (uint32_t)hdr[0] | (uint32_t)hdr[1] << 8 | (uint32_t)hdr[2] << 16 | (uint32_t)hdr[3] << 24; have = 0;
+                        if (!need || need > d.insize) { printf("net: bad frame length %u\n", need); drop = 1; }
+                    }
+                } else if (!drop && (have += (uint32_t)n) == need) {
+                    hn = 0; st_frames++; st_bytes += need + 4;
+                    OMX_BUFFERHEADERTYPE *ib = NULL;
+                    for (int i = 0; i < 50 && !ib && !g_stop; i++) {    // the decoder runs far ahead: a wait is rare
+                        pthread_mutex_lock(&hd_mu); if (hd_nin > 0) ib = hd_infree[--hd_nin]; pthread_mutex_unlock(&hd_mu);
+                        if (!ib) usleep(1000);
+                    }
+                    if (!ib) st_qdrop++;
+                    else {
+                        size_t len = au_copy(ib->pBuffer, au, need);
+                        ib->nOffset = 0; ib->nFilledLen = (OMX_U32)len; ib->nFlags = OMX_BUFFERFLAG_ENDOFFRAME;
+                        ib->nTimeStamp = (OMX_TICKS)fed; hd_tin[fed & 63] = now_s(); fed++;
+                        OMX_EmptyThisBuffer(d.h, ib);
+                    }
+                }
+                if (drop) { close(cs); cs = -1; printf("net: sender gone\n"); }
+            }
+        }
+        if (hd_err) { printf("ERROR: hardware decoder error 0x%x\n", (unsigned)hd_err); rc = 5; break; }
+        if (hd_psc) { printf("ERROR: the stream is not %dx%d\n", w, h); rc = 5; break; }
+        double t = now_s();
+        if (t - t_timing >= 1.0) {
+            t_timing = t;
+            for (int i = 0; i < g_nr && !rc; i++) {
+                int tw, th;
+                if (g_r[i].tw && !get_out_size(&g_r[i], &tw, &th) && tw > 0 && th > 0 && (tw != g_r[i].tw || th != g_r[i].th)) {
+                    printf("eye %d: display timing changed %dx%d -> %dx%d: restart\n", g_r[i].eye, g_r[i].tw, g_r[i].th, tw, th);
+                    rc = 7;
+                }
+            }
+            if (g_restart) rc = 7;
+            if (rc) break;
+        }
+        if (t - t_fps >= 1.0) {
+            unsigned long fr = st_frames; g_fps_live = (fr - fps_frames) / (t - t_fps); fps_frames = fr;
+            unsigned long long by = st_bytes; g_mbps_live = (by - fps_bytes) * 8e-6 / (t - t_fps); fps_bytes = by; t_fps = t;
+            if (g_mbps_live <= 0) g_mbps_live = 0.001;       // net mode, nothing arriving: still the net line
+            int mb = mem_avail_mb(); mem_now = mb;
+            mem_low = mb >= 0 && mb < MEM_STOP_MB ? mem_low + 1 : 0;
+            if (mem_low >= 2) { printf("ERROR: the goggles are nearly out of RAM (%d MB available): stopping\n", mb); rc = 5; break; }
+        }
+        if (t - t_stat >= 5.0) {
+            unsigned long fr = st_frames, sh = st_shown;
+            if (cs >= 0 || fr != last_frames)
+                printf("%.1f fps in, %.1f shown | dropped %lu, display busy %lu, skipped late %lu | decode %.1f ms, copy %.1f ms, compose+show %.1f ms | RAM free %d MB\n", (fr - last_frames) / (t - t_stat),
+                       (sh - last_shown) / (t - t_stat), st_qdrop, st_busy, st_late, st_decoded ? st_dec_s * 1000.0 / (double)st_decoded : 0.0,
+                       st_shown ? st_copy_s * 1000.0 / (double)st_shown : 0.0, st_shown ? st_comp_s * 1000.0 / (double)st_shown : 0.0, mem_now);
+            last_frames = fr; last_shown = sh; t_stat = t;
+        }
+    }
+    if (cs >= 0) close(cs);
+    close(ls);
+    np.run = 0;
+    pthread_mutex_lock(&np.mu); pthread_cond_broadcast(&np.cv); pthread_mutex_unlock(&np.mu);
+    pthread_join(th_copy, NULL); pthread_join(th_show, NULL);
+    if (g_zc_on) pthread_join(th_rcopy, NULL);
+    hd_close(&d);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc < 2) { fprintf(stderr, "usage: hdmiin list | grab N DIR [opts] | play [opts] | demo [SECONDS] [opts] | measure [N] [opts] | flip [N] [opts] | bench FILE.jpg [N] | jingle [1|2|3|FILE] | timing restore | clock\n"); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: hdmiin list | grab N DIR [opts] | play [opts] | demo [SECONDS] [opts] | wait [SECONDS] [opts] | net [opts] | measure [N] [opts] | flip [N] [opts] | bench FILE.jpg [N] | jingle [1|2|3|FILE] | timing restore | clock\n"); return 2; }
     const char *cmd = argv[1];
     if (!strcmp(cmd, "bench")) return argc < 3 ? 2 : bench(argv[2], argc > 3 ? atoi(argv[3]) : 60);
     if (!strcmp(cmd, "jingle")) {                         // jingle [1|2|3|FILE]: play a tune alone
@@ -1283,12 +1904,13 @@ int main(int argc, char **argv) {
         g_measure = cmd[0] == 'f' ? 2 : 1;
         if (argc > 2 && argv[2][0] != '-') { g_meas_left = atoi(argv[2]); ai = 3; }
     }
-    double demo_s = 20;
-    if (!strcmp(cmd, "demo") && argc > 2 && argv[2][0] != '-') { demo_s = atof(argv[2]); ai = 3; }
+    double demo_s = 20; int port = 5600, fps_given = 0;
+    if (!strcmp(cmd, "net")) { w = 1920; h = 1080; range = 0; }   // H.264 from a PC: already limited range
+    if ((!strcmp(cmd, "demo") || !strcmp(cmd, "wait")) && argc > 2 && argv[2][0] != '-') { demo_s = atof(argv[2]); ai = 3; }
     for (; ai + 1 < argc; ai += 2) {
         const char *o = argv[ai], *v = argv[ai + 1];
         if (!strcmp(o, "-s")) sscanf(v, "%dx%d", &w, &h);
-        else if (!strcmp(o, "-r")) fps = atof(v);
+        else if (!strcmp(o, "-r")) { fps = atof(v); fps_given = 1; }
         else if (!strcmp(o, "-f")) mjpg = strcmp(v, "yuy2") != 0;
         else if (!strcmp(o, "-e")) eye = atoi(v);
         else if (!strcmp(o, "-t")) nthr = atoi(v);
@@ -1298,6 +1920,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(o, "-R")) range = atoi(v) != 0;
         else if (!strcmp(o, "-T")) g_timing = atoi(v) != 0;
         else if (!strcmp(o, "-J")) g_jingle = atoi(v) != 0;
+        else if (!strcmp(o, "-p")) port = atoi(v);
+        else if (!strcmp(o, "-Z")) g_zc_want = atoi(v) != 0;
     }
     if (eye < 0 || eye > 2) return 2;
     if (nthr < 1) nthr = 1; if (nthr > 4) nthr = 4;
@@ -1305,6 +1929,15 @@ int main(int argc, char **argv) {
 
     struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = on_sig;     // no SA_RESTART: wake the loop
     sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
+    if (!strcmp(cmd, "wait")) {                            // no camera yet: waiting screen with the menu
+        if (display_start(eye, ow, oh, 30, splash, range, 1280, 720)) return 5;
+        int rc = wait_card(demo_s > 20 ? demo_s : 300);
+        g_stop = 1;
+        display_stop(rc != 7 && rc != 8);
+        printf("stopped (%s)\n", rc == 8 ? "camera plugged in" : rc == 7 ? "display timing changed" : rc == 3 ? "no camera, waited long enough" : "signal");
+        fflush(stdout);
+        _exit(rc);
+    }
     if (!strcmp(cmd, "demo")) {
         if (display_start(eye, ow, oh, 60, splash, range, 1280, 720)) return 5;
         int rc = demo(demo_s, 60);
@@ -1314,12 +1947,36 @@ int main(int argc, char **argv) {
         fflush(stdout);
         _exit(rc);
     }
+    if (!strcmp(cmd, "net")) {
+        if (getenv("HDMI_ZCPROBE")) g_zc_probe = 1;
+        pic_set ps; pic_defaults(&ps); pic_load(&ps, PIC_FILE); g_sbs_start = ps.sbs;
+        int full = w * 9 >= h * 28, tw = w;
+        g_stereo = (full || ps.sbs) && !(w & 3);
+        if (g_stereo && full) tw = w / 2;
+        zc_w = w; zc_h = h;
+        g_zc_half = g_zc_want && g_stereo && full;
+        if (display_start(eye, ow, oh, (int)fps, splash, range, tw, h)) return 5;
+        read_panel_hz(g_info_hz, sizeof g_info_hz, eye);
+        g_info_nominal = fps;
+        snprintf(g_info_src, sizeof g_info_src, "H264 %dX%d%s", w, h, g_stereo ? " 3D" : "");
+        int rc = net_play(port, w, h);
+        g_stop = 1;
+        display_stop(rc != 7);
+        printf("stopped (%s): %lu frames in, %lu shown\n", rc == 7 ? "display timing changed" : rc ? "error" : "signal", st_frames, st_shown);
+        fflush(stdout);
+        _exit(rc);
+    }
     uvc_dev u; memset(&u, 0, sizeof u);
     if (uvc_open(&u) < 0) { printf("ERROR: no USB video capture card found (is the port in host mode?)\n"); return 3; }
     if (!strcmp(cmd, "list")) { uvc_list(&u); return 0; }
     if (strcmp(cmd, "play") && strcmp(cmd, "grab") && strcmp(cmd, "measure") && strcmp(cmd, "flip")) return 2;
 
     uvc_stream s; memset(&s, 0, sizeof s);
+    if (!strcmp(cmd, "play") && !fps_given) {           // the menu's CAMERA FPS row: 60 or 100
+        pic_set ps; pic_defaults(&ps); pic_load(&ps, PIC_FILE);
+        fps = PIC_CAM_FPS(ps.cam); g_cam_start = ps.cam;
+        printf("camera fps asked: %.0f (menu)\n", fps);
+    }
     if (uvc_negotiate(&u, mjpg, w, h, fps, &s) < 0) return 4;
     g_s = &s;
     size_t cap = s.maxframe > (size_t)w * h * 2 ? s.maxframe : (size_t)w * h * 2;
@@ -1327,7 +1984,21 @@ int main(int argc, char **argv) {
     g_cur = 0;
 
     pthread_t th[4]; int started = 0;
-    if (!g_grab_dir && !g_measure && display_start(eye, ow, oh, (int)(1e7 / s.ival + 0.5), splash, range, w, h)) return 5;
+    int tw = w;                                          // the size the eyes' timing is chosen for
+    if (!g_grab_dir && !g_measure) {
+        pic_set ps; pic_defaults(&ps); pic_load(&ps, PIC_FILE); g_sbs_start = ps.sbs;
+        int full = w * 9 >= h * 28;                     // 32:9 and wider: two full pictures
+        g_stereo = (full || ps.sbs) && !(w & 3);
+        if (g_stereo && full) tw = w / 2;
+        if (g_stereo) printf("3D split: %s halves, %dx%d per eye\n", full ? "full" : "half width", w / 2, h);
+    }
+    if (!g_grab_dir && !g_measure && display_start(eye, ow, oh, (int)(1e7 / s.ival + 0.5), splash, range, tw, h)) return 5;
+    if (!g_grab_dir && !g_measure) {
+        read_panel_hz(g_info_hz, sizeof g_info_hz, eye);
+        g_info_nominal = 1e7 / s.ival;
+        snprintf(g_info_src, sizeof g_info_src, "%s %dX%d%s", s.f->mjpg ? "MJPG" : "YUY2", s.f->w, s.f->h, g_stereo ? " 3D" : "");
+        printf("info: %s %.0f FPS %s\n", g_info_src, g_info_nominal, g_info_hz);
+    }
     if (!g_grab_dir)                                    // play and measure both decode with workers
         for (; started < nthr; started++) pthread_create(&th[started], NULL, worker, NULL);
     int rc = capture(&u, &s, g_grab_dir != NULL || g_measure);
