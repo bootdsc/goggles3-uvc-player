@@ -18,5 +18,5 @@ CLANG="$NDK_BIN/clang"; [ -x "$CLANG" ] || CLANG="$NDK_BIN/clang.exe"
 "$CLANG" --target=aarch64-linux-android28 -mcpu=cortex-a55 -O3 -Wall -Wextra -Wno-unused-parameter \
   -Iinclude -fPIE -pie \
   -Wl,--pack-dyn-relocs=none -Wl,--allow-shlib-undefined -Wl,-z,max-page-size=4096 \
-  hdmiin.c jpgdec.c "$DJI_LIBS/libOmxCore.so" "$DJI_LIBS/libduml_hal.so" -o hdmiin
+  hdmiin.c jpgdec.c picture.c "$DJI_LIBS/libOmxCore.so" "$DJI_LIBS/libduml_hal.so" -lm -o hdmiin
 ls -l hdmiin

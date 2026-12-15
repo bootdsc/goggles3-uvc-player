@@ -16,17 +16,27 @@ raw usbfs, decodes the stream, and feeds DJI's video renderer from an ordinary p
 
 ## What it does
 
-- Auto-detects a UVC device on the USB-C port and shows it full-screen, scaled to the panel.
+- Auto-detects a UVC device on the USB-C port and shows it full-screen in both eyes, each eye
+  at its own display timing (left 1920x1080, right 1280x720 on the Goggles 3).
+- Corrects the colour range: capture cards send full-range JPEG, the goggles' video plane
+  expects BT.601 limited range, so an uncorrected picture is too contrasty and oversaturated.
+- A picture menu on the joystick: brightness, contrast, saturation, white balance
+  (warm / neutral / cool).
+- A short start-up splash (built in, or your own: see [Splash](#splash)).
 - Survives sleep/unplug: when the card leaves the bus the stock UI returns and the player
   waits; when it is back, the picture restarts. Only an explicit *off* (or a PC on the port)
   ends the mode.
 - Decodes MJPEG in software (own baseline-JPEG decoder, no library), or converts YUY2.
-- All state and logs stay in RAM. Nothing is written to flash while running.
+- All state and logs stay in RAM. The only write to flash is the picture settings file, and
+  only when the menu closes after a change.
 
 ### Button control (with the companion button daemon)
 
-- **Triple-tap BACK** — toggle the UVC player on/off (exit to the stock background).
-- **Double-tap BACK** — the analog/live view (unchanged; handled by the pass-through tool).
+- **Triple-tap BACK**: toggle the UVC player on/off (exit to the stock background).
+- **Double-tap BACK**: the analog/live view (handled by the pass-through tool); ignored while
+  the UVC player is on, so the two never fight over the video planes.
+- **Joystick** (while the player runs): UP / DOWN opens the picture menu and moves between
+  rows, LEFT / RIGHT changes the value. It closes after 4 s without a key.
 
 ## How it works
 
@@ -36,8 +46,11 @@ raw usbfs, decodes the stream, and feeds DJI's video renderer from an ordinary p
 - Assembles UVC payloads into frames and decodes MJPEG to NV12 with `jpgdec.c` (Annex K
   default tables, restart markers, 4:2:2 / 4:2:0 / 4:4:4). Multi-threaded, frames kept in
   order, the oldest waiting frame dropped if decode falls behind.
-- Scales to the panel and renders through `OMX.dji.iv_renderer.yuv.liveview` on the
-  left-eye video plane (`-e 2` drives both eyes).
+- Learns each eye's display timing (a short-lived child process opens the renderers and reads
+  their output size), applies the colour tables, scales to each eye (720p goes to the 1080p
+  eye by a NEON x1.5 scaler and to the 720p eye as it is) and renders through
+  `OMX.dji.iv_renderer.yuv.liveview` on both eyes. If an eye's timing changes while running,
+  the player exits with code 7 and the supervisor restarts it at the new size.
 
 See [NOTES.md](NOTES.md) for the detailed device findings (USB-C role control, media-server
 workmode, UI-layer hide, the MS2109 mode list).
@@ -63,7 +76,7 @@ DJI_LIBS=/path/to/djilibs
 ```
 
 ```sh
-sh build.sh      # produces ./hdmiin (aarch64, Android API 28)
+sh build.sh      # produces ./hdmiin (aarch64, Android API 28) from hdmiin.c jpgdec.c picture.c
 ```
 
 The OpenMAX IL headers are bundled under `include/` (Khronos, MIT-style; see NOTICE).
@@ -76,6 +89,8 @@ Push `hdmiin` and `hdmi.sh` to the goggles. The supervisor expects:
 /data/local/tmp/g3/hdmi/hdmiin      the player
 /data/local/tmp/g3/hdmi.sh          the on/off/toggle/status supervisor
 /data/local/tmp/g3/hdmi/opts        optional: one line of hdmiin options
+/data/local/tmp/g3/hdmi/picture     written by the menu: bright=N contrast=N sat=N wb=warm|neutral|cool
+/data/local/tmp/g3/hdmi/splash.bin  optional: your own splash (tools/make_splash.py)
 ```
 
 Always install over a copy, never on top of a running file:
@@ -89,23 +104,61 @@ Control:
 
 ```sh
 sh hdmi.sh on | off | toggle | status
+sh hdmi.sh awake [MIN]      # keep the screens on for MIN minutes (default 30); awake 0 ends it
 ```
 
 `on` sets the USB-C port to host, frees the video plane (media-server workmode 1 → 11),
-hides the UI layers, and runs the player under a supervisor. `off` reverses all of it.
+hides the UI layers, and runs the player under a supervisor. `off` reverses all of it, and
+logs whether the display state afterwards matches the one before `on`.
+
+`awake` holds the face sensor off so the screens do not sleep (and the card does not drop off
+the bus) while the goggles are not worn. It is a RAM file (`/tmp/prox_hold`), so a reboot
+clears it; it needs the companion UI layer (`vst_ui.so`) from 2026-12-14 or later.
 
 ### The player directly
 
 ```
 hdmiin list                     print the device's formats
 hdmiin play  [opts]             show on the panel until SIGTERM / SIGINT
+hdmiin demo  [SECONDS] [opts]   no card needed: a test picture through the display path
 hdmiin grab  N DIR [opts]       save N raw frames to DIR (use a RAM dir), no display
 hdmiin measure [N] [opts]       latency instrumentation (see below)
 hdmiin bench FILE.jpg [N]       decode one frame N times, print the speed
 ```
 
-Options: `-s WxH` (default 1280x720), `-r fps` (60), `-f mjpg|yuy2`, `-e 0|1|2` eye,
-`-t N` decode threads (3), `-q N` queue depth (2), `-o WxH` panel size (1920x1080).
+Options: `-s WxH` (default 1280x720), `-r fps` (60), `-f mjpg|yuy2`, `-e 0|1|2` eye
+(0 left, 1 right, 2 both: default), `-t N` decode threads (3), `-q N` queue depth (2),
+`-o WxH` force one picture size for every eye (default: each eye's timing), `-S 0` no splash,
+`-R 0` no colour range fix.
+
+Exit codes: 0 stopped, 2 usage, 3 no card, 4 format refused, 5 display failed, 6 card gone,
+7 display timing changed.
+
+## Picture menu
+
+| Row | Range | One step |
+|---|---|---|
+| Brightness | -10 .. +10 | 3 Y levels |
+| Contrast | -10 .. +10 | 4 % |
+| Saturation | -10 .. +10 | 5 % |
+| White balance | warm, neutral, cool | 6 chroma levels |
+
+Brightness here is the picture's own; the goggles' panel brightness is not reachable from the
+player yet. Settings are read at start and saved when the menu closes after a change.
+
+## Splash
+
+About 1.5 s at start: "CYBERDECK CAFE" in shimmering amber dots, a sparkle shooting across,
+the letters collapsing to the centre, where the feed opens as an iris. It plays on the first
+start of each `on`, not on the restarts after sleep. To use your own picture or animation:
+
+```sh
+python tools/make_splash.py logo.gif splash.bin       # PNG, JPEG, GIF, animated PNG / WebP
+adb push splash.bin /data/local/tmp/g3/hdmi/splash.bin
+```
+
+The file is NV12 frames (about 62 MB for 1.5 s at 1280x720 30 fps); it is capped at 4 s.
+Delete it to get the built-in splash back. `-S 0` in the opts file turns the splash off.
 
 ## Resolution
 
@@ -136,6 +189,7 @@ is busy as a host. They resolve the goggles' address from `G3_HOST`, or a one-li
 - `find_goggles.py [--save]` — scan this PC's networks for the goggles' shell.
 - `wait_shell.py` / `wait_port.py` — wait for the shell / for the USB-C port to change.
 - `check_decode.py` — compare a grabbed frame's decode against Pillow.
+- `make_splash.py`: a picture or animation to the player's `splash.bin`.
 
 ## Portability
 

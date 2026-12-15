@@ -9,13 +9,20 @@
 //   hdmiin list                         print the card's formats
 //   hdmiin grab N DIR [opts]            save N raw frames to DIR (use /tmp: RAM), no display
 //   hdmiin play [opts]                  show on the panel until SIGTERM / SIGINT
+//   hdmiin demo [SECONDS] [opts]        no card: a test picture through the display path (20 s)
 //   hdmiin bench FILE.jpg [N]           decode one saved frame N times, print the speed
 // opts: -s WxH (default 1280x720)  -r fps (default 60)  -f mjpg|yuy2 (default mjpg)
-//       -e 0|1|2  eye: 0 = vop0 (default), 1 = vop1, 2 = both   -t N decode threads (default 3)
+//       -e 0|1|2  eye: 0 = left (vop0), 1 = right (vop1), 2 = both (default)
+//       -t N decode threads (default 3)
 //       -q N  frames allowed to wait for decode before the oldest is dropped (default 2)
-//       -o WxH  panel size the picture is scaled to (default 1920x1080)
+//       -o WxH  force every eye's picture to this size (default: each eye's display timing,
+//               learned by a probe at start)
+//       -S 0  no start-up splash        -R 0  no full-to-limited range fix (picture.h)
+// Play mode: the joystick (omc_keys, grabbed while running) opens a picture menu; settings in
+// PIC_FILE, written only when the menu closes after a change. Splash: SPLASH_FILE if present
+// (tools/make_splash.py), else the built-in one.
 // Exit: 0 stopped by signal, 2 usage, 3 no card, 4 card refused the format, 5 display failed,
-//       6 card unplugged.
+//       6 card unplugged, 7 display timing changed (restart to match it).
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -26,13 +33,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <linux/input.h>
 #include <linux/usbdevice_fs.h>
 #include <arm_neon.h>
 #include "OMX_Core.h"
 #include "OMX_Component.h"
+#include "OMX_IVCommon.h"
 #include "jpgdec.h"
+#include "picture.h"
+
+#define PIC_FILE "/data/local/tmp/g3/hdmi/picture"
+#define SPLASH_FILE "/data/local/tmp/g3/hdmi/splash.bin"
 
 static volatile sig_atomic_t g_stop;
 static void on_sig(int s) { (void)s; g_stop = 1; }
@@ -58,6 +74,20 @@ static int read_strip16(const uint8_t *y, int stride, int w, int h, unsigned *ou
     for (int k = 1; k <= 16; k++) if (cell[k] > thr) v |= 1u << (16 - k);
     *out = v;
     return 0;
+}
+// Flip test (latency mode 2): mean luma of a patch in each of the 17 strip cells, same
+// positions as read_strip16. All decoding is done on the PC (tools/analyze_flip.py).
+static void read_cells17(const uint8_t *y, int stride, int w, int h, int out[17]) {
+    int row = h / 20, dy = h / 80, dx = w / 80;
+    for (int i = 0; i < 17; i++) {
+        int x = (int)(((long)i * w) / 17) + w / 34, sum = 0, n = 0;
+        for (int yy = row - dy; yy <= row + dy; yy++) {
+            if (yy < 0 || yy >= h) continue;
+            const uint8_t *r = y + (size_t)yy * stride;
+            for (int xx = x - dx; xx <= x + dx; xx++) if (xx >= 0 && xx < w) { sum += r[xx]; n++; }
+        }
+        out[i] = n ? sum / n : 0;
+    }
 }
 static unsigned rd16(const uint8_t *p) { return p[0] | (p[1] << 8); }
 static unsigned rd32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((unsigned)p[3] << 24); }
@@ -289,10 +319,14 @@ static void payload(const uint8_t *p, int n) {
 #define MAXBUF 16
 typedef struct {
     OMX_HANDLETYPE h; int eye, stride, slice, nb;
+    int pw, ph;             // picture size sent to this eye
+    int tw, th;             // the eye's display timing when it started (0 = unknown)
+    int si;                 // index into g_sz (pictures of one size are made once)
+    pthread_mutex_t omx_mu; // one OpenMAX call at a time on this handle (workers, splash, timing check)
     OMX_BUFFERHEADERTYPE *freeb[MAXBUF]; int nfree;
     int state_done, error;
 } rend;
-static rend g_r[2]; static int g_nr;
+static rend g_r[2]; static int g_nr, g_probing;
 static pthread_mutex_t r_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t r_cv = PTHREAD_COND_INITIALIZER;
 
@@ -333,8 +367,23 @@ extern int duss_hal_attach_disp(void);
 extern int duss_hal_detach_disp(void);
 static hal_entry_t g_hal_table[] = { { "/dev/dji_display", (void *)duss_hal_attach_disp, (void *)duss_hal_detach_disp }, { 0, 0, 0 } };
 
+// The renderer's output size (OutputSize 0x0700001E): 0x0 before it starts, then the eye's
+// display timing (1920x1080 left / 1280x720 right in the UI's timing, 1280x720 both in
+// pass-through's "3D timing"). A picture larger than the timing is not shown and a smaller
+// one is not scaled, so each eye gets a picture of its own timing's size.
+static int get_out_size(rend *r, int *w, int *h) {
+    OMX_FRAMESIZETYPE fs; INIT(fs); fs.nPortIndex = 0;
+    pthread_mutex_lock(&r->omx_mu);
+    OMX_ERRORTYPE e = OMX_GetConfig(r->h, (OMX_INDEXTYPE)0x0700001E, &fs);
+    pthread_mutex_unlock(&r->omx_mu);
+    if (e) return -1;
+    *w = (int)fs.nWidth; *h = (int)fs.nHeight;
+    return 0;
+}
+
 static int rend_open(rend *r, int eye, int w, int h, int fps) {
-    memset(r, 0, sizeof *r); r->eye = eye; r->state_done = -1;
+    memset(r, 0, sizeof *r); r->eye = eye; r->state_done = -1; r->pw = w; r->ph = h;
+    pthread_mutex_init(&r->omx_mu, NULL);
     OMX_ERRORTYPE e = OMX_GetHandle(&r->h, (OMX_STRING)"OMX.dji.iv_renderer.yuv.liveview", r, &g_cbs);
     if (e || !r->h) { printf("ERROR: renderer GetHandle 0x%x\n", (unsigned)e); return -1; }
     OMX_PARAM_U32TYPE as; INIT(as); as.nPortIndex = 0; as.nU32 = (OMX_U32)eye;
@@ -349,7 +398,7 @@ static int rend_open(rend *r, int eye, int w, int h, int fps) {
     INIT(pd); pd.nPortIndex = 0; OMX_GetParameter(r->h, OMX_IndexParamPortDefinition, &pd);
     r->stride = pd.format.video.nStride; r->slice = (int)pd.format.video.nSliceHeight;
     r->nb = pd.nBufferCountActual > MAXBUF ? MAXBUF : (int)pd.nBufferCountActual;
-    printf("display eye %d: set 0x%x -> %ux%u stride %d slice %d, %d buffers of %u B\n", eye, (unsigned)e,
+    if (!g_probing) printf("display eye %d: set 0x%x -> %ux%u stride %d slice %d, %d buffers of %u B\n", eye, (unsigned)e,
            (unsigned)pd.format.video.nFrameWidth, (unsigned)pd.format.video.nFrameHeight, r->stride, r->slice,
            r->nb, (unsigned)pd.nBufferSize);
     if ((size_t)r->stride * r->slice * 3 / 2 > pd.nBufferSize || r->stride < w || r->slice < h) { printf("ERROR: renderer buffer too small\n"); return -1; }
@@ -362,33 +411,70 @@ static int rend_open(rend *r, int eye, int w, int h, int fps) {
     if (!wait_state(r, OMX_StateIdle, 5000)) { printf("ERROR: eye %d: no display plane (renderer error 0x%x). Something else holds it.\n", eye, (unsigned)r->error); return -1; }
     OMX_SendCommand(r->h, OMX_CommandStateSet, OMX_StateExecuting, NULL);
     if (!wait_state(r, OMX_StateExecuting, 5000)) { printf("ERROR: eye %d: renderer did not start (0x%x)\n", eye, (unsigned)r->error); return -1; }
+    int tw = 0, th = 0;
+    if (!get_out_size(r, &tw, &th) && tw > 0 && th > 0) { r->tw = tw; r->th = th; }
+    if (!g_probing)
+        printf("eye %d: display timing %dx%d, picture %dx%d%s\n", eye, r->tw, r->th, w, h,
+               r->tw && (r->tw != w || r->th != h) ? " (MISMATCH: may not show)" : "");
     pthread_mutex_lock(&r_mu);
     for (int i = 0; i < r->nb; i++) r->freeb[r->nfree++] = bufs[i];
     pthread_mutex_unlock(&r_mu);
     return 0;
 }
 
-// Copy one NV12 picture into a free renderer buffer and queue it.
-static void rend_show(rend *r, const uint8_t *y, const uint8_t *uv, int w, int h, int sstride) {
+// Copy one NV12 picture (the eye's size) into a free renderer buffer and queue it.
+static void rend_show(rend *r, const pic_img *p) {
     OMX_BUFFERHEADERTYPE *b = NULL;
     pthread_mutex_lock(&r_mu);
     if (r->nfree > 0) b = r->freeb[--r->nfree];
     pthread_mutex_unlock(&r_mu);
     if (!b) { __sync_fetch_and_add(&st_busy, 1); return; }
     uint8_t *dy = b->pBuffer, *duv = b->pBuffer + (size_t)r->stride * r->slice;
-    for (int i = 0; i < h; i++) memcpy(dy + (size_t)i * r->stride, y + (size_t)i * sstride, (size_t)w);
-    for (int i = 0; i < h / 2; i++) memcpy(duv + (size_t)i * r->stride, uv + (size_t)i * sstride, (size_t)w);
+    for (int i = 0; i < p->h; i++) memcpy(dy + (size_t)i * r->stride, p->y + (size_t)i * p->stride, (size_t)p->w);
+    for (int i = 0; i < p->h / 2; i++) memcpy(duv + (size_t)i * r->stride, p->uv + (size_t)i * p->stride, (size_t)p->w);
     b->nOffset = 0; b->nFilledLen = (OMX_U32)((size_t)r->stride * r->slice * 3 / 2); b->nFlags = 0;
     b->nTimeStamp = (OMX_TICKS)(now_s() * 1e6);
-    if (OMX_EmptyThisBuffer(r->h, b)) {
-        pthread_mutex_lock(&r_mu); r->freeb[r->nfree++] = b; pthread_mutex_unlock(&r_mu);
-    }
+    pthread_mutex_lock(&r->omx_mu);
+    OMX_ERRORTYPE e = OMX_EmptyThisBuffer(r->h, b);
+    pthread_mutex_unlock(&r->omx_mu);
+    if (e) { pthread_mutex_lock(&r_mu); r->freeb[r->nfree++] = b; pthread_mutex_unlock(&r_mu); }
 }
 
-// ------------------------------------------------------------------ scale to the panel
-// The video plane has no hardware scaler in the UI's 1920x1080 timing: a smaller picture is
-// placed unscaled in the middle. So every picture is brought to the panel size here.
-static int g_pw = 1920, g_ph = 1080;
+// Learn each eye's display timing: a child process opens the renderer(s) at 1280x720, reads
+// the output size once they run, reports it through a pipe and leaves (leaving the process
+// releases the planes). Nothing is shown. Same method as goggles-display's sdrplay.
+static int probe_sizes(int eye, int sz[2][2]) {
+    int fd[2];
+    memset(sz, 0, sizeof(int) * 4);
+    if (pipe(fd)) return -1;
+    pid_t p = fork();
+    if (p < 0) { close(fd[0]); close(fd[1]); return -1; }
+    if (p == 0) {
+        close(fd[0]);
+        int out[4] = { 0, 0, 0, 0 };
+        g_probing = 1;
+        duss_hal_initialize(g_hal_table);
+        if (OMX_Init() == OMX_ErrorNone)
+            for (int e = 0; e < 2; e++)
+                if ((eye == 2 || eye == e) && rend_open(&g_r[e], e, 1280, 720, 60) == 0) { out[2 * e] = g_r[e].tw; out[2 * e + 1] = g_r[e].th; }
+        if (write(fd[1], out, sizeof out) != (ssize_t)sizeof out) _exit(1);
+        _exit(0);
+    }
+    close(fd[1]);
+    struct pollfd pf = { fd[0], POLLIN, 0 };
+    int out[4] = { 0, 0, 0, 0 }, ok = 0;
+    if (poll(&pf, 1, 15000) > 0 && read(fd[0], out, sizeof out) == (ssize_t)sizeof out) ok = 1;
+    close(fd[0]);
+    if (!ok) kill(p, SIGKILL);
+    waitpid(p, NULL, 0);
+    for (int e = 0; e < 2; e++) { sz[e][0] = out[2 * e]; sz[e][1] = out[2 * e + 1]; }
+    return ok ? 0 : -1;
+}
+
+// ------------------------------------------------------------------ scale to each eye
+// The video plane does not scale: a smaller picture is placed unscaled in the middle, a larger
+// one is not shown. So every picture is brought to its eye's timing size here.
+static int g_sz[2][2], g_nsz;       // the distinct eye sizes in use
 
 // One row, 2 samples -> 3 (x1.5): a, (a+2b)/3, (2b+c)/3. w even; writes w*3/2 bytes.
 static void hrow15(const uint8_t *s, int w, uint8_t *d) {
@@ -447,20 +533,163 @@ static void scale15(const uint8_t *s, int sstride, int w, int h, uint8_t *d, int
 }
 // Any other size: nearest neighbour into the largest centred rectangle of the same shape,
 // black around it (never stretched). Slow path, only for the unusual modes.
-static void scale_fit(const uint8_t *y, const uint8_t *uv, int w, int h, int sstride, uint8_t *py, uint8_t *puv) {
-    int dw = g_pw, dh = (int)((long)g_pw * h / w);
-    if (dh > g_ph) { dh = g_ph; dw = (int)((long)g_ph * w / h); }
+static void scale_fit(const uint8_t *y, const uint8_t *uv, int w, int h, int sstride, uint8_t *py, uint8_t *puv, int pw, int ph) {
+    int dw = pw, dh = (int)((long)pw * h / w);
+    if (dh > ph) { dh = ph; dw = (int)((long)ph * w / h); }
     dw &= ~3; dh &= ~1;
-    int ox = ((g_pw - dw) / 2) & ~1, oy = ((g_ph - dh) / 2) & ~1;
-    memset(py, 16, (size_t)g_pw * g_ph); memset(puv, 128, (size_t)g_pw * g_ph / 2);
+    int ox = ((pw - dw) / 2) & ~1, oy = ((ph - dh) / 2) & ~1;
+    memset(py, 16, (size_t)pw * ph); memset(puv, 128, (size_t)pw * ph / 2);
     for (int j = 0; j < dh; j++) {
-        const uint8_t *sr = y + (size_t)((long)j * h / dh) * sstride; uint8_t *o = py + (size_t)(oy + j) * g_pw + ox;
+        const uint8_t *sr = y + (size_t)((long)j * h / dh) * sstride; uint8_t *o = py + (size_t)(oy + j) * pw + ox;
         for (int i = 0; i < dw; i++) o[i] = sr[(long)i * w / dw];
     }
     for (int j = 0; j < dh / 2; j++) {
-        const uint8_t *sr = uv + (size_t)((long)j * (h / 2) / (dh / 2)) * sstride; uint8_t *o = puv + (size_t)(oy / 2 + j) * g_pw + ox;
+        const uint8_t *sr = uv + (size_t)((long)j * (h / 2) / (dh / 2)) * sstride; uint8_t *o = puv + (size_t)(oy / 2 + j) * pw + ox;
         for (int i = 0; i < dw / 2; i++) { int sx = (int)((long)i * (w / 2) / (dw / 2)) * 2; o[2 * i] = sr[sx]; o[2 * i + 1] = sr[sx + 1]; }
     }
+}
+
+// One eye-size picture made from a source picture: the source itself when the sizes match,
+// x1.5 (720p to 1080p), or the fit-and-letterbox slow path. buf holds the scaled planes.
+typedef struct { uint8_t *y, *uv; } planes;
+static pic_img make_out(uint8_t *y, uint8_t *uv, int w, int h, int stride, int k, planes buf, uint8_t *tmp) {
+    int pw = g_sz[k][0], ph = g_sz[k][1];
+    pic_img o = { y, uv, w, h, stride };
+    if (pw == w && ph == h) return o;
+    if (w * 3 == pw * 2 && h * 3 == ph * 2) {
+        scale15(y, stride, w, h, buf.y, pw, 0, tmp);
+        scale15(uv, stride, w, h / 2, buf.uv, pw, 1, tmp);
+    } else scale_fit(y, uv, w, h, stride, buf.y, buf.uv, pw, ph);
+    o.y = buf.y; o.uv = buf.uv; o.w = pw; o.h = ph; o.stride = pw;
+    return o;
+}
+static planes alloc_planes(int k) {
+    size_t n = (size_t)g_sz[k][0] * g_sz[k][1];
+    planes p = { malloc(n), malloc(n / 2) };
+    if (!p.y || !p.uv) { printf("ERROR: out of memory\n"); _exit(5); }
+    memset(p.y, 16, n); memset(p.uv, 128, n / 2);
+    return p;
+}
+
+// ------------------------------------------------------------------ picture settings, menu, splash
+static pthread_mutex_t g_pmu = PTHREAD_MUTEX_INITIALIZER;
+static pic_set g_set; static pic_lut g_lut; static unsigned g_lut_gen;
+static int g_menu_open, g_menu_row;
+static double g_splash_t0, g_splash_end;     // monotonic s; g_splash_end 0 = no splash, no iris
+
+static int open_input(const char *name) {
+    for (int i = 0; i < 16; i++) {
+        char p[32], n[64] = ""; snprintf(p, sizeof p, "/dev/input/event%d", i);
+        int fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        if (ioctl(fd, EVIOCGNAME(sizeof n - 1), n) >= 0 && !strcmp(n, name)) return fd;
+        close(fd);
+    }
+    return -1;
+}
+
+static void save_picture(void) {
+    pthread_mutex_lock(&g_pmu); pic_set s = g_set; pthread_mutex_unlock(&g_pmu);
+    if (pic_save(&s, PIC_FILE)) printf("ERROR: cannot write %s: %s\n", PIC_FILE, strerror(errno));
+    else printf("picture saved: bright %d contrast %d sat %d wb %s\n", s.bright, s.contrast, s.sat, pic_wb_name(s.wb));
+}
+
+// Joystick: UP / DOWN open the menu and move between rows, LEFT / RIGHT change the value; the
+// menu closes after 4 s without a key. Only omc_keys (the joystick directions) is grabbed:
+// gpio_keys carries BACK, which the button daemon needs for the triple-tap that ends HDMI.
+// The grab ends when the process exits.
+static void *keys_thread(void *arg) {
+    (void)arg;
+    int fd = open_input("omc_keys");
+    if (fd < 0) { printf("joystick (omc_keys) not found: no picture menu\n"); return NULL; }
+    if (ioctl(fd, EVIOCGRAB, 1)) printf("note: joystick grab refused (%s): the hidden UI sees the keys too\n", strerror(errno));
+    double last = 0; int dirty = 0;
+    while (!g_stop) {
+        struct pollfd pf = { fd, POLLIN, 0 };
+        if (poll(&pf, 1, 200) > 0) {
+            struct input_event ev[16];
+            ssize_t n = read(fd, ev, sizeof ev);
+            for (int i = 0; n > 0 && i < n / (ssize_t)sizeof ev[0]; i++) {
+                if (ev[i].type != EV_KEY || ev[i].value == 0) continue;      // press and auto-repeat
+                int c = ev[i].code;
+                if (c != KEY_UP && c != KEY_DOWN && c != KEY_LEFT && c != KEY_RIGHT) continue;
+                pthread_mutex_lock(&g_pmu);
+                if (c == KEY_UP || c == KEY_DOWN) {
+                    if (!g_menu_open) { g_menu_open = 1; g_menu_row = 0; }
+                    else g_menu_row = (g_menu_row + (c == KEY_DOWN ? 1 : MENU_ROWS - 1)) % MENU_ROWS;
+                } else if (g_menu_open) {
+                    pic_menu_step(&g_set, g_menu_row, c == KEY_RIGHT ? 1 : -1);
+                    pic_build(&g_set, &g_lut); g_lut_gen++; dirty = 1;
+                }
+                pthread_mutex_unlock(&g_pmu);
+                last = now_s();
+            }
+        }
+        if (g_menu_open && now_s() - last > 4.0) {
+            pthread_mutex_lock(&g_pmu); g_menu_open = 0; pthread_mutex_unlock(&g_pmu);
+            if (dirty) { save_picture(); dirty = 0; }
+        }
+    }
+    if (dirty) save_picture();
+    ioctl(fd, EVIOCGRAB, 0);
+    close(fd);
+    return NULL;
+}
+
+// Splash file (tools/make_splash.py): "SPL1", then u32 width, height, frame count, fps, then
+// the frames as NV12 (width x height x 3/2 bytes each).
+typedef struct { const uint8_t *base; size_t len; unsigned w, h, n, fps; } splash_file;
+static splash_file g_spf;
+
+static int splash_load(const char *path, splash_file *s) {
+    memset(s, 0, sizeof *s);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) || st.st_size < 20) { close(fd); return -1; }
+    void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) return -1;
+    const uint8_t *b = m;
+    unsigned w = rd32(b + 4), h = rd32(b + 8), n = rd32(b + 12), fps = rd32(b + 16);
+    size_t fsz = (size_t)w * h * 3 / 2;
+    if (memcmp(b, "SPL1", 4) || !w || !h || (w | h) & 1 || w > 3840 || h > 2160 || !n || !fps || fps > 120
+        || 20 + fsz * n > (size_t)st.st_size) {
+        printf("ERROR: %s is not a valid splash file: built-in splash used\n", path);
+        munmap(m, (size_t)st.st_size);
+        return -1;
+    }
+    s->base = b + 20; s->len = (size_t)st.st_size; s->w = w; s->h = h; s->n = n; s->fps = fps;
+    return 0;
+}
+
+// Runs from start until g_splash_end; the decode workers drop camera frames meanwhile.
+static void *splash_thread(void *arg) {
+    (void)arg;
+    planes buf[2]; pic_img img[2];
+    uint8_t *tmp = malloc(3840 + 64);
+    for (int k = 0; k < g_nsz; k++) buf[k] = alloc_planes(k);
+    double frame = 1.0 / 60, next = now_s();
+    while (!g_stop) {
+        double t = now_s();
+        if (t >= g_splash_end) break;
+        t -= g_splash_t0;
+        for (int k = 0; k < g_nsz; k++) {
+            if (g_spf.base) {
+                unsigned i = (unsigned)(t * g_spf.fps); if (i >= g_spf.n) i = g_spf.n - 1;
+                uint8_t *y = (uint8_t *)g_spf.base + (size_t)i * g_spf.w * g_spf.h * 3 / 2, *uv = y + (size_t)g_spf.w * g_spf.h;
+                img[k] = make_out(y, uv, (int)g_spf.w, (int)g_spf.h, (int)g_spf.w, k, buf[k], tmp);
+            } else {
+                img[k] = (pic_img){ buf[k].y, buf[k].uv, g_sz[k][0], g_sz[k][1], g_sz[k][0] };
+                osd_splash(&img[k], t);
+            }
+        }
+        for (int i = 0; i < g_nr; i++) rend_show(&g_r[i], &img[g_r[i].si]);
+        next += frame;
+        double s = next - now_s();
+        if (s > 0) usleep((useconds_t)(s * 1e6)); else next = now_s();
+    }
+    return NULL;
 }
 
 // ------------------------------------------------------------------ decode workers
@@ -478,15 +707,88 @@ static void yuy2_to_nv12(const uint8_t *s, int w, int h, uint8_t *y, uint8_t *uv
     }
 }
 
+// One decoded source picture to one picture per eye size: colour tables, scaling, iris, menu.
+typedef struct { planes buf[2]; uint8_t *tmp; pic_lut lut; unsigned gen; } comp_ctx;
+static void comp_init(comp_ctx *c, int w, int h) {
+    memset(c, 0, sizeof *c); c->gen = ~0u; c->tmp = malloc(3840 + 64);
+    for (int k = 0; k < g_nsz; k++) if (g_sz[k][0] != w || g_sz[k][1] != h) c->buf[k] = alloc_planes(k);
+}
+static void compose(comp_ctx *c, uint8_t *y, uint8_t *uv, int w, int h, int stride, double t, pic_img out[2]) {
+    pthread_mutex_lock(&g_pmu);
+    if (c->gen != g_lut_gen) { c->lut = g_lut; c->gen = g_lut_gen; }
+    pic_set ms = g_set; int mrow = g_menu_open ? g_menu_row : -1;
+    pthread_mutex_unlock(&g_pmu);
+    // Colour first, at source size (decoder planes are the caller's own: in place is safe).
+    pic_apply(&c->lut, y, uv, w, h, stride);
+    // Every eye size from the corrected source before drawing on any of them: a direct picture
+    // IS the source, and the menu drawn on it must not reach the scaled one.
+    for (int k = 0; k < g_nsz; k++) out[k] = make_out(y, uv, w, h, stride, k, c->buf[k], c->tmp);
+    double ti = t - g_splash_end;
+    for (int k = 0; k < g_nsz; k++) {
+        if (g_splash_end > 0 && ti < IRIS_S) osd_iris(&out[k], ti / IRIS_S);
+        if (mrow >= 0) osd_menu(&out[k], &ms, mrow);
+    }
+}
+
+// demo: no card. A moving test picture (full-range colour bars and a grey ramp, the way a
+// capture card would send them) through the same path as play: splash, colour, scaling, menu,
+// timing watch. For checking the display side over USB adb.
+static int demo(double secs, int fps) {
+    const int w = 1280, h = 720;
+    uint8_t *y = malloc((size_t)w * h), *uv = malloc((size_t)w * h / 2);
+    static const uint8_t bars[8][3] = {      // full-range Y, U, V: white yellow cyan green magenta red blue black
+        { 255, 128, 128 }, { 226, 0, 149 }, { 179, 171, 0 }, { 150, 44, 21 }, { 105, 212, 235 }, { 76, 85, 255 }, { 29, 255, 107 }, { 0, 128, 128 } };
+    comp_ctx cx; comp_init(&cx, w, h);
+    double t0 = now_s(), t_tim = t0, comp_s = 0; unsigned long n = 0; int rc = 0;
+    while (!g_stop && (secs <= 0 || now_s() - t0 < secs)) {
+        double t = now_s();
+        if (t < g_splash_end) { usleep(20000); continue; }
+        for (int j = 0; j < h; j++) {
+            uint8_t *r = y + (size_t)j * w;
+            for (int i = 0; i < w; i++) r[i] = j < h * 2 / 3 ? bars[i * 8 / w][0] : (uint8_t)(i * 255 / (w - 1));
+        }
+        for (int j = 0; j < h / 2; j++) {
+            uint8_t *c = uv + (size_t)j * w;
+            for (int i = 0; i < w; i += 2) {
+                int b = i * 8 / w, top = j < h / 3;
+                c[i] = top ? bars[b][1] : 128; c[i + 1] = top ? bars[b][2] : 128;
+            }
+        }
+        int bx = (int)(n * 8 % (unsigned long)(w - 32));           // a moving white block: motion check
+        for (int j = h - 80; j < h - 48; j++) memset(y + (size_t)j * w + bx, 255, 32);
+        pic_img out[2];
+        double tc = now_s();
+        compose(&cx, y, uv, w, h, w, t, out);
+        comp_s += now_s() - tc;
+        for (int i = 0; i < g_nr; i++) rend_show(&g_r[i], &out[g_r[i].si]);
+        n++; st_shown++;
+        if (t - t_tim >= 1.0) {
+            t_tim = t;
+            for (int i = 0; i < g_nr && !rc; i++) {
+                int tw, th;
+                if (g_r[i].tw && !get_out_size(&g_r[i], &tw, &th) && tw > 0 && th > 0 && (tw != g_r[i].tw || th != g_r[i].th)) {
+                    printf("eye %d: display timing changed %dx%d -> %dx%d: restart\n", g_r[i].eye, g_r[i].tw, g_r[i].th, tw, th);
+                    rc = 7;
+                }
+            }
+            if (rc) break;
+        }
+        double s = t + 1.0 / fps - now_s();
+        if (s > 0) usleep((useconds_t)(s * 1e6));
+    }
+    printf("demo: %lu pictures in %.1f s, display busy %lu, colour + scaling + overlay %.1f ms per picture\n",
+           n, now_s() - t0, st_busy, n ? comp_s * 1e3 / (double)n : 0.0);
+    return rc;
+}
+
+static unsigned long st_splashdrop;
 static void *worker(void *arg) {
     (void)arg;
     jpg_dec jd; jpg_init(&jd);
     int w = g_s->f->w, h = g_s->f->h;
     uint8_t *ry = NULL, *ruv = NULL;
     if (!g_s->f->mjpg) { ry = malloc((size_t)w * h); ruv = malloc((size_t)w * h / 2); }
-    int direct = w == g_pw && h == g_ph, x15 = w * 3 == g_pw * 2 && h * 3 == g_ph * 2;
-    uint8_t *py = NULL, *puv = NULL, *tmp = malloc((size_t)g_pw + 64);
-    if (!direct) { py = malloc((size_t)g_pw * g_ph); puv = malloc((size_t)g_pw * g_ph / 2); }
+    comp_ctx cx; comp_init(&cx, w, h);
     for (;;) {
         pthread_mutex_lock(&g_mu);
         while (!g_nready && !g_stop) pthread_cond_wait(&g_cv_ready, &g_mu);
@@ -498,29 +800,32 @@ static void *worker(void *arg) {
         pthread_mutex_unlock(&g_mu);
 
         double t0 = now_s();
-        const uint8_t *y = NULL, *uv = NULL; int stride = w, ok = 1;
-        if (g_s->f->mjpg) {
+        int skip = !g_measure && t0 < g_splash_end;     // splash on screen: drop the frame undecoded
+        uint8_t *y = NULL, *uv = NULL; int stride = w, ok = !skip;
+        if (skip) ;
+        else if (g_s->f->mjpg) {
             ok = jpg_decode(&jd, g_slot[si].d, g_slot[si].len) == 0 && jd.w == w && jd.h == h;
             y = jd.y; uv = jd.uv; stride = jd.stride;
         } else { yuy2_to_nv12(g_slot[si].d, w, h, ry, ruv); y = ry; uv = ruv; }
-        if (ok && !direct) {
-            if (x15) {
-                scale15(y, stride, w, h, py, g_pw, 0, tmp);
-                scale15(uv, stride, w, h / 2, puv, g_pw, 1, tmp);
-            } else scale_fit(y, uv, w, h, stride, py, puv);
-            y = py; uv = puv; stride = g_pw;
-        }
+        pic_img out[2];
+        if (ok && !g_measure) compose(&cx, y, uv, w, h, stride, t0, out);   // measure reads the raw decoded frame
         double dt = now_s() - t0;
 
         if (g_measure) {                                // latency mode: log strip time + goggles times, no render
             double t_dec = now_real_ms();
-            unsigned v = 0;
-            int good = ok && read_strip16(y, stride, w, h, &v) == 0;
+            unsigned v = 0; int c[17];
+            int good = ok && g_measure == 1 && read_strip16(y, stride, w, h, &v) == 0;
+            if (ok && g_measure == 2) read_cells17(y, stride, w, h, c);
             pthread_mutex_lock(&g_mu);
             g_freeq[g_nfree++] = si;
             if (ok) st_decoded++; else st_decfail++;
             st_dec_s += dt;
             if (good) printf("M %u %.3f %.3f\n", v, tarr, t_dec);
+            if (ok && g_measure == 2) {
+                printf("R %.3f %.3f", tarr, t_dec);
+                for (int i = 0; i < 17; i++) printf(" %d", c[i]);
+                printf("\n");
+            }
             if (g_meas_left && ++g_meas_n >= (unsigned long)g_meas_left) g_stop = 1;
             pthread_mutex_unlock(&g_mu);
             continue;
@@ -529,11 +834,10 @@ static void *worker(void *arg) {
         pthread_mutex_lock(&g_mu);
         g_freeq[g_nfree++] = si;
         while (g_show_seq != seq && !g_stop) pthread_cond_wait(&g_cv_turn, &g_mu);   // keep picture order
-        st_dec_s += dt;
-        if (ok) st_decoded++; else st_decfail++;
+        if (ok) { st_dec_s += dt; st_decoded++; } else if (skip) st_splashdrop++; else st_decfail++;
         pthread_mutex_unlock(&g_mu);
         if (ok && !g_stop) {
-            for (int i = 0; i < g_nr; i++) rend_show(&g_r[i], y, uv, g_pw, g_ph, stride);
+            for (int i = 0; i < g_nr; i++) rend_show(&g_r[i], &out[g_r[i].si]);
             __sync_fetch_and_add(&st_shown, 1);
         }
         pthread_mutex_lock(&g_mu);
@@ -564,7 +868,7 @@ static int capture(uvc_dev *u, const uvc_stream *s, int quiet_stats) {
         for (int k = 0; k < npkt; k++) urb[i]->iso_frame_desc[k].length = (unsigned)psize;
         if (ioctl(u->fd, USBDEVFS_SUBMITURB, urb[i]) < 0) { printf("ERROR: submit urb: %s\n", strerror(errno)); return 4; }
     }
-    double t_stat = now_s(), t_last_frame = t_stat; unsigned long last_frames = 0, last_shown = 0;
+    double t_stat = now_s(), t_last_frame = t_stat, t_timing = t_stat; unsigned long last_frames = 0, last_shown = 0;
     int rc = 0;
     while (!g_stop) {
         struct pollfd pf = { .fd = u->fd, .events = POLLOUT };
@@ -585,6 +889,20 @@ static int capture(uvc_dev *u, const uvc_stream *s, int quiet_stats) {
         }
         if (rc) break;
         double t = now_s();
+        if (t - t_timing >= 1.0) {
+            // An eye whose display timing changed (pass-through, a wake in another mode) needs a
+            // picture of the new size, set before its renderer starts: leave with 7, the
+            // supervisor restarts the player at once.
+            t_timing = t;
+            for (int i = 0; i < g_nr && !rc; i++) {
+                int tw, th;
+                if (g_r[i].tw && !get_out_size(&g_r[i], &tw, &th) && tw > 0 && th > 0 && (tw != g_r[i].tw || th != g_r[i].th)) {
+                    printf("eye %d: display timing changed %dx%d -> %dx%d: restart\n", g_r[i].eye, g_r[i].tw, g_r[i].th, tw, th);
+                    rc = 7;
+                }
+            }
+            if (rc) break;
+        }
         if (st_frames != last_frames) t_last_frame = t;
         if (t - t_stat >= 5.0) {
             unsigned long fr = st_frames, sh = st_shown;
@@ -598,6 +916,7 @@ static int capture(uvc_dev *u, const uvc_stream *s, int quiet_stats) {
     }
     for (int i = 0; i < NURB; i++) ioctl(u->fd, USBDEVFS_DISCARDURB, urb[i]);
     if (rc != 6 && !s->alt->bulk) { si.altsetting = 0; ioctl(u->fd, USBDEVFS_SETINTERFACE, &si); }
+    if (st_splashdrop) printf("%lu frames dropped under the splash\n", st_splashdrop);
     return rc;
 }
 
@@ -620,14 +939,78 @@ static int bench(const char *path, int n) {
     return 0;
 }
 
+// Display side of play and demo: per-eye sizes, renderers, picture settings, splash, joystick.
+static pthread_t g_th_keys, g_th_splash; static int g_keys, g_spl;
+static int display_start(int eye, int ow, int oh, int rfps, int splash, int range) {
+    // Picture size per eye: forced by -o, else each eye's display timing (probe).
+    int sz[2][2] = { { 1920, 1080 }, { 1280, 720 } };       // the UI timing: fallback
+    if (ow) { sz[0][0] = sz[1][0] = ow; sz[0][1] = sz[1][1] = oh; }
+    else {
+        int ps[2][2], pr = probe_sizes(eye, ps);
+        printf("display timing: left %dx%d, right %dx%d%s\n", ps[0][0], ps[0][1], ps[1][0], ps[1][1], pr ? " (probe failed)" : "");
+        for (int e = 0; e < 2; e++)
+            if (ps[e][0] >= 64 && ps[e][1] >= 64 && ps[e][0] <= 3840 && ps[e][1] <= 2160 && !((ps[e][0] | ps[e][1]) & 1)) { sz[e][0] = ps[e][0]; sz[e][1] = ps[e][1]; }
+            else if (eye == 2 || eye == e) printf("eye %d: timing unknown, using %dx%d\n", e, sz[e][0], sz[e][1]);
+        usleep(300 * 1000);                         // let the kernel finish releasing the probe's planes
+    }
+    printf("duss_hal_initialize %d\n", duss_hal_initialize(g_hal_table));
+    OMX_ERRORTYPE e = OMX_Init();
+    if (e) { printf("ERROR: OMX_Init 0x%x\n", (unsigned)e); return 5; }
+    for (int i = 0; i < (eye == 2 ? 2 : 1); i++) {
+        int ev = eye == 2 ? i : eye;
+        if (rend_open(&g_r[i], ev, sz[ev][0], sz[ev][1], rfps)) {
+            if (i == 1) { printf("ERROR: right eye did not open: left eye only\n"); break; }
+            return 5;
+        }
+        g_nr = i + 1;
+    }
+    for (int i = 0; i < g_nr; i++) {                // distinct sizes: each made once per frame
+        int k = 0;
+        while (k < g_nsz && (g_sz[k][0] != g_r[i].pw || g_sz[k][1] != g_r[i].ph)) k++;
+        if (k == g_nsz) { g_sz[k][0] = g_r[i].pw; g_sz[k][1] = g_r[i].ph; g_nsz++; }
+        g_r[i].si = k;
+    }
+    pic_defaults(&g_set); g_set.range = range;
+    int have = pic_load(&g_set, PIC_FILE) == 0;
+    pic_build(&g_set, &g_lut);
+    printf("picture: range fix %s, bright %d contrast %d sat %d wb %s%s\n", range ? "on" : "off", g_set.bright,
+           g_set.contrast, g_set.sat, pic_wb_name(g_set.wb), have ? "" : " (defaults)");
+    if (splash) {
+        double dur = SPLASH_S;
+        if (splash_load(SPLASH_FILE, &g_spf) == 0) {
+            dur = (double)g_spf.n / g_spf.fps;
+            if (dur > 4) dur = 4;
+            printf("splash: %s, %ux%u, %u frames at %u/s\n", SPLASH_FILE, g_spf.w, g_spf.h, g_spf.n, g_spf.fps);
+        }
+        g_splash_t0 = now_s(); g_splash_end = g_splash_t0 + dur;
+        g_spl = pthread_create(&g_th_splash, NULL, splash_thread, NULL) == 0;
+    }
+    g_keys = pthread_create(&g_th_keys, NULL, keys_thread, NULL) == 0;
+    return 0;
+}
+static void display_stop(void) {
+    if (g_spl) pthread_join(g_th_splash, NULL);
+    if (g_keys) pthread_join(g_th_keys, NULL);       // saves unsaved menu changes
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc < 2) { fprintf(stderr, "usage: hdmiin list | grab N DIR [opts] | play [opts] | measure [N] [opts] | bench FILE.jpg [N]\n"); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: hdmiin list | grab N DIR [opts] | play [opts] | demo [SECONDS] [opts] | measure [N] [opts] | flip [N] [opts] | bench FILE.jpg [N] | clock\n"); return 2; }
     const char *cmd = argv[1];
     if (!strcmp(cmd, "bench")) return argc < 3 ? 2 : bench(argv[2], argc > 3 ? atoi(argv[3]) : 60);
-    int w = 1280, h = 720, mjpg = 1, eye = 0, nthr = 3, ai = 2; double fps = 60;
+    if (!strcmp(cmd, "clock")) {                          // fork-free clock echo for PC offset sync: read a byte, print CLOCK_REALTIME ns
+        setvbuf(stdout, NULL, _IONBF, 0); char c;
+        while (read(0, &c, 1) == 1) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); printf("T%lld\n", (long long)t.tv_sec * 1000000000LL + t.tv_nsec); }
+        return 0;
+    }
+    int w = 1280, h = 720, mjpg = 1, eye = 2, nthr = 3, ai = 2, ow = 0, oh = 0, splash = 1, range = 1; double fps = 60;
     if (!strcmp(cmd, "grab")) { if (argc < 4) return 2; g_grab_left = atoi(argv[2]); g_grab_dir = argv[3]; ai = 4; }
-    if (!strcmp(cmd, "measure")) { g_measure = 1; if (argc > 2 && argv[2][0] != '-') { g_meas_left = atoi(argv[2]); ai = 3; } }
+    if (!strcmp(cmd, "measure") || !strcmp(cmd, "flip")) {
+        g_measure = cmd[0] == 'f' ? 2 : 1;
+        if (argc > 2 && argv[2][0] != '-') { g_meas_left = atoi(argv[2]); ai = 3; }
+    }
+    double demo_s = 20;
+    if (!strcmp(cmd, "demo") && argc > 2 && argv[2][0] != '-') { demo_s = atof(argv[2]); ai = 3; }
     for (; ai + 1 < argc; ai += 2) {
         const char *o = argv[ai], *v = argv[ai + 1];
         if (!strcmp(o, "-s")) sscanf(v, "%dx%d", &w, &h);
@@ -636,18 +1019,30 @@ int main(int argc, char **argv) {
         else if (!strcmp(o, "-e")) eye = atoi(v);
         else if (!strcmp(o, "-t")) nthr = atoi(v);
         else if (!strcmp(o, "-q")) g_maxpend = atoi(v);
-        else if (!strcmp(o, "-o")) sscanf(v, "%dx%d", &g_pw, &g_ph);
+        else if (!strcmp(o, "-o")) { if (sscanf(v, "%dx%d", &ow, &oh) != 2 || ow < 64 || oh < 64 || ow > 3840 || oh > 2160 || (ow | oh) & 1) return 2; }
+        else if (!strcmp(o, "-S")) splash = atoi(v) != 0;
+        else if (!strcmp(o, "-R")) range = atoi(v) != 0;
     }
+    if (eye < 0 || eye > 2) return 2;
     if (nthr < 1) nthr = 1; if (nthr > 4) nthr = 4;
     if (g_maxpend < 1) g_maxpend = 1; if (g_maxpend > NSLOT - nthr - 2) g_maxpend = NSLOT - nthr - 2;
 
+    struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = on_sig;     // no SA_RESTART: wake the loop
+    sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
+    if (!strcmp(cmd, "demo")) {
+        if (display_start(eye, ow, oh, 60, splash, range)) return 5;
+        int rc = demo(demo_s, 60);
+        g_stop = 1;
+        display_stop();
+        printf("stopped (%s)\n", rc == 7 ? "display timing changed" : "done");
+        fflush(stdout);
+        _exit(rc);
+    }
     uvc_dev u; memset(&u, 0, sizeof u);
     if (uvc_open(&u) < 0) { printf("ERROR: no USB video capture card found (is the port in host mode?)\n"); return 3; }
     if (!strcmp(cmd, "list")) { uvc_list(&u); return 0; }
-    if (strcmp(cmd, "play") && strcmp(cmd, "grab") && strcmp(cmd, "measure")) return 2;
+    if (strcmp(cmd, "play") && strcmp(cmd, "grab") && strcmp(cmd, "measure") && strcmp(cmd, "flip")) return 2;
 
-    struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = on_sig;     // no SA_RESTART: wake the loop
-    sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
     uvc_stream s; memset(&s, 0, sizeof s);
     if (uvc_negotiate(&u, mjpg, w, h, fps, &s) < 0) return 4;
     g_s = &s;
@@ -656,21 +1051,15 @@ int main(int argc, char **argv) {
     g_cur = 0;
 
     pthread_t th[4]; int started = 0;
-    if (!g_grab_dir && !g_measure) {
-        printf("duss_hal_initialize %d\n", duss_hal_initialize(g_hal_table));
-        OMX_ERRORTYPE e = OMX_Init();
-        if (e) { printf("ERROR: OMX_Init 0x%x\n", (unsigned)e); return 5; }
-        int rfps = (int)(1e7 / s.ival + 0.5);
-        if (eye == 2) { if (rend_open(&g_r[0], 0, g_pw, g_ph, rfps) || rend_open(&g_r[1], 1, g_pw, g_ph, rfps)) return 5; g_nr = 2; }
-        else { if (rend_open(&g_r[0], eye, g_pw, g_ph, rfps)) return 5; g_nr = 1; }
-    }
+    if (!g_grab_dir && !g_measure && display_start(eye, ow, oh, (int)(1e7 / s.ival + 0.5), splash, range)) return 5;
     if (!g_grab_dir)                                    // play and measure both decode with workers
         for (; started < nthr; started++) pthread_create(&th[started], NULL, worker, NULL);
     int rc = capture(&u, &s, g_grab_dir != NULL || g_measure);
     g_stop = 1;
     pthread_mutex_lock(&g_mu); pthread_cond_broadcast(&g_cv_ready); pthread_cond_broadcast(&g_cv_turn); pthread_mutex_unlock(&g_mu);
     for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
-    printf("stopped (%s): %lu frames in, %lu shown\n", rc == 6 ? "card unplugged" : rc ? "error" : "signal", st_frames, st_shown);
+    display_stop();
+    printf("stopped (%s): %lu frames in, %lu shown\n", rc == 6 ? "card unplugged" : rc == 7 ? "display timing changed" : rc ? "error" : "signal", st_frames, st_shown);
     fflush(stdout);
     _exit(rc);      // leaving the process releases the display plane; the renderer's own teardown can hang
 }
