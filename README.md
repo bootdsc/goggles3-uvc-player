@@ -47,7 +47,7 @@ raw usbfs, decodes the stream, and feeds DJI's video renderer from an ordinary p
   timing (720p in: 1280x720 on both; 1080p in: 1920x1080 on both), the way the camera view
   does, and puts the goggles' own timings back when it stops. At 720p the goggles' date/uptime
   readout is not shown.
-- **Joystick** (while the player runs): UP / DOWN opens the picture menu and moves between
+- **Joystick** (while the player runs): UP / DOWN opens the settings menu and moves between
   rows, LEFT / RIGHT changes the value. It closes after 4 s without a key.
 
 ## How it works
