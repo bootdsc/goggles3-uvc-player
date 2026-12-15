@@ -13,8 +13,8 @@
 #define PIC_STEPS 10            // brightness, contrast, saturation each run -PIC_STEPS..+PIC_STEPS
 
 typedef struct { int range, bright, contrast, sat, wb, tune, fps, sbs, cam; } pic_set;   // wb: -1 warm, 0 neutral, 1 cool; fps: counter on; sbs: 3D side by side; cam: camera rate asked, 0 = 60 fps, 1 = 100 fps
-#define PIC_TUNES 3             // boot tune: 0 off, 1..PIC_TUNES (hdmiin.c holds the tunes),
-#define PIC_TUNE_AUTO 4         // or AUTO (default): tune 1 on the first start after a boot, then tune 3 (WOO)
+#define PIC_TUNES 3             // boot tune: 0 off, 1..PIC_TUNES (hdmiin.c holds the tunes); slot 1 is not
+#define PIC_TUNE_AUTO 4         // offered in the menu. PIC_TUNE_AUTO: legacy value, maps to PINK at start-up.
 typedef struct { uint8_t y[256], u[256], v[256]; } pic_lut;
 typedef struct { uint8_t *y, *uv; int w, h, stride; } pic_img;     // NV12, both planes share stride
 

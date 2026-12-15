@@ -739,6 +739,7 @@ static void save_picture(void) {
 // gpio_keys carries BACK, which the button daemon needs for the triple-tap that ends HDMI.
 // The grab ends when the process exits.
 static void jingle_preview(int tune);                          // the boot tune row plays its choice
+static void egg_rearm(void);                                   // a boot tune change re-arms the hidden slot
 static void *keys_thread(void *arg) {
     (void)arg;
     int fd = open_input("omc_keys");
@@ -746,7 +747,7 @@ static void *keys_thread(void *arg) {
     if (ioctl(fd, EVIOCGRAB, 1)) printf("note: joystick grab refused (%s): the hidden UI sees the keys too\n", strerror(errno));
     double last = 0; int dirty = 0;
     while (!g_stop) {
-        int preview = -1;
+        int preview = -1, rearm = 0;
         struct pollfd pf = { fd, POLLIN, 0 };
         if (poll(&pf, 1, 200) > 0) {
             struct input_event ev[16];
@@ -760,14 +761,16 @@ static void *keys_thread(void *arg) {
                     if (!g_menu_open) { g_menu_open = 1; g_menu_row = 0; }
                     else g_menu_row = (g_menu_row + (c == KEY_DOWN ? 1 : MENU_ROWS - 1)) % MENU_ROWS;
                 } else if (g_menu_open) {
+                    int oldtune = g_set.tune;
                     pic_menu_step(&g_set, g_menu_row, c == KEY_RIGHT ? 1 : -1);
                     pic_build(&g_set, &g_lut); g_lut_gen++; dirty = 1;
-                    if (g_menu_row == MENU_TUNE_ROW) preview = g_set.tune;
+                    if (g_menu_row == MENU_TUNE_ROW) { preview = g_set.tune; if (g_set.tune != oldtune) rearm = 1; }
                 }
                 pthread_mutex_unlock(&g_pmu);
                 last = now_s();
             }
         }
+        if (rearm) egg_rearm();
         if (preview > 0) jingle_preview(preview);
         if (g_menu_open && now_s() - last > 4.0) {
             pthread_mutex_lock(&g_pmu); g_menu_open = 0; pthread_mutex_unlock(&g_pmu);
@@ -994,7 +997,10 @@ static int wait_card(double max_s) {
         if (t < g_splash_end) { usleep(20000); continue; }
         pic_img out[2];
         compose(&cx, y, uv, w, h, w, t, out);
-        for (int k = 0; k < g_nsz; k++) osd_wait(&out[k], t - t0);
+        pthread_mutex_lock(&g_pmu);
+        pic_set ws = g_set; int wrow = g_menu_open ? g_menu_row : -1;
+        pthread_mutex_unlock(&g_pmu);
+        for (int k = 0; k < g_nsz; k++) { osd_wait(&out[k], t - t0); if (wrow >= 0) osd_menu(&out[k], &ws, wrow); }
         for (int i = 0; i < g_nr; i++) rend_show(&g_r[i], &out[g_r[i].si]);
         if (t - t_tim >= 1.0) {
             t_tim = t;
@@ -1196,9 +1202,8 @@ static pthread_t g_th_keys, g_th_splash; static int g_keys, g_spl;
 #define BUZZ "/sys/class/pwm/pwmchip0/pwm1"
 #define JINGLE_FILE "/data/local/tmp/g3/hdmi/jingle.txt"
 #define JMAX 256
-// Tune 1, CHIME (default): an 8-bit Easter egg, a few bars of a well-known tune at 1.35x (tempo and pitch),
-// made with tools/rtttl2jingle.py --up 2 --ff 1.35 --gap-ms 18, the held A trilled A-B every
-// 55 ms. About 3.4 s.
+// Tune 1: a short 8-bit chime, made with tools/rtttl2jingle.py --up 2 --ff 1.35 --gap-ms 18, the
+// held note trilled a whole step every 55 ms. About 3.4 s. Not offered in the menu.
 static const unsigned short jingle_egg[][2] = {
     { 3172, 88 }, { 0, 18 }, { 3560, 88 }, { 0, 18 }, { 4234, 88 }, { 0, 18 }, { 3172, 88 },
     { 0, 18 }, { 5334, 194 }, { 0, 18 }, { 0, 106 }, { 5334, 194 }, { 0, 18 }, { 0, 106 },
@@ -1240,18 +1245,40 @@ static const struct { const unsigned short (*t)[2]; int n, glide; } jingle_tunes
     { jingle_egg, (int)(sizeof jingle_egg / sizeof jingle_egg[0]), 0 },
     { jingle_pink, (int)(sizeof jingle_pink / sizeof jingle_pink[0]), 0 },
     { jingle_woo, (int)(sizeof jingle_woo / sizeof jingle_woo[0]), 1 } };
-// AUTO: CHIME on the first start after a boot, WOO after that (the marker is in RAM, so a
-// reboot brings CHIME back once).
+// The boot tune at start-up: normally the menu's pick (default PINK). A genuine power-on is the
+// first start since boot, when the RAM marker TUNE_PLAYED is absent. A small persistent counter
+// (EGG_FILE, survives reboots) counts those power-ons while armed; on the EGG_BOOT'th one slot 1
+// plays once in place of the pick, then it disarms. Changing the boot tune in the menu re-arms it
+// (egg_rearm), so the surprise returns a few boots after any change. Slot 1 is never a saved pick.
 #define TUNE_PLAYED "/tmp/g3_tune_played"
+#define EGG_FILE "/data/local/tmp/g3/hdmi/bootstate"
+#define EGG_BOOT 3
+static void egg_read(int *boots, int *armed) {
+    *boots = 0; *armed = 1;                                        // fresh: armed, nothing counted yet
+    FILE *f = fopen(EGG_FILE, "r");
+    if (f) { if (fscanf(f, "%d %d", boots, armed) != 2) { *boots = 0; *armed = 1; } fclose(f); }
+}
+static void egg_write(int boots, int armed) {
+    FILE *f = fopen(EGG_FILE, "w"); if (f) { fprintf(f, "%d %d\n", boots, armed); fclose(f); }
+}
+static void egg_rearm(void) { egg_write(0, 1); }
 static int boot_tune(int set) {
-    if (set != PIC_TUNE_AUTO) return set;
-    if (access(TUNE_PLAYED, F_OK) == 0) return 3;
-    FILE *f = fopen(TUNE_PLAYED, "w"); if (f) fclose(f);
-    return 1;
+    if (set == 1 || set == PIC_TUNE_AUTO) set = 2;                 // slot 1 and legacy AUTO both mean PINK
+    int fresh = access(TUNE_PLAYED, F_OK) != 0;
+    if (fresh) { FILE *f = fopen(TUNE_PLAYED, "w"); if (f) fclose(f); }
+    if (fresh) {
+        int boots, armed; egg_read(&boots, &armed);
+        if (armed) {
+            if (++boots >= EGG_BOOT) { egg_write(0, 0); return 1; }
+            egg_write(boots, 1);
+        }
+    }
+    return set;
 }
 static int g_jingle = 1;
 static const char *g_jfile;                                    // hdmiin jingle FILE: audition another
 static int g_jbusy;                                            // a tune is playing (one at a time)
+static volatile int g_jint;                                    // set to cut the playing tune short (menu changed pick)
 static pthread_t g_th_jingle; static int g_jin;
 static int g_bz[3] = { -1, -1, -1 };                          // enable, period, duty_cycle
 static void buzz_w(int i, unsigned long v) {
@@ -1273,7 +1300,7 @@ static void j_sleep_until(double t) {
 // `n` updates of pitch `hz` (0 = silence) on two voices, hz x ma and hz x mb. The buzzer is on
 // only while both voices are high; the PWM is written only when that changes.
 static void j_run(double hz, double ma, double mb, long n) {
-    for (long i = 0; i < n && !g_stop; i++) {
+    for (long i = 0; i < n && !g_stop && !g_jint; i++) {
         int on = 0;
         if (hz > 0) {
             g_jph[0] += hz * ma / JRATE; g_jph[0] -= floor(g_jph[0]);
@@ -1285,10 +1312,10 @@ static void j_run(double hz, double ma, double mb, long n) {
     }
 }
 static void j_notes(const unsigned short (*t)[2], int n) {           // the note and an octave below
-    for (int i = 0; i < n && !g_stop; i++) j_run(t[i][0], 1.0, 0.5, (long)t[i][1] * JRATE / 1000);
+    for (int i = 0; i < n && !g_stop && !g_jint; i++) j_run(t[i][0], 1.0, 0.5, (long)t[i][1] * JRATE / 1000);
 }
 static void j_glide(const unsigned short (*p)[2], int n) {           // the voice pitch x6 and x3
-    for (int i = 0; i + 1 < n && !g_stop; i++) {
+    for (int i = 0; i + 1 < n && !g_stop && !g_jint; i++) {
         long len = (long)(p[i + 1][0] - p[i][0]) * JRATE / 10000;
         for (long k = 0; k < len; k++) {
             double hz = p[i][1];
@@ -1324,7 +1351,7 @@ static void *jingle_thread(void *arg) {
     if (access(BUZZ, F_OK) != 0) { FILE *e = fopen("/sys/class/pwm/pwmchip0/export", "w"); if (e) { fputs("1", e); fclose(e); } }
     buzz_open(); buzz_w(2, 0); buzz_w(1, JPER); buzz_w(0, 1);
     g_jph[0] = g_jph[1] = 0; g_jon = 0; g_jat = now_s() + 0.002;
-    if (glide) for (int r = 0; r < WOO_TIMES && !g_stop; r++) {
+    if (glide) for (int r = 0; r < WOO_TIMES && !g_stop && !g_jint; r++) {
         if (r) j_run(0, 0, 0, (long)WOO_GAP_MS * JRATE / 1000);
         j_glide((const unsigned short (*)[2])t, n);
     } else j_notes((const unsigned short (*)[2])t, n);
@@ -1334,7 +1361,12 @@ static void *jingle_thread(void *arg) {
 }
 // The menu's preview: the chosen tune, unless one is already playing.
 static void jingle_preview(int tune) {
-    if (tune < 1 || tune > PIC_TUNES || g_jbusy) return;
+    if (tune < 1 || tune > PIC_TUNES) return;
+    if (g_jbusy) {                                              // a tune is still sounding: cut it short first
+        g_jint = 1;
+        for (int i = 0; i < 300 && g_jbusy; i++) { struct timespec ts = { 0, 1000000 }; nanosleep(&ts, NULL); }
+        g_jint = 0;                                            // before the new thread starts its loops
+    }
     pthread_t th;
     if (pthread_create(&th, NULL, jingle_thread, (void *)(intptr_t)tune) == 0) pthread_detach(th);
 }
@@ -1475,7 +1507,7 @@ static int display_start(int eye, int ow, int oh, int rfps, int splash, int rang
         g_splash_t0 = now_s(); g_splash_end = g_splash_t0 + dur;
         g_spl = pthread_create(&g_th_splash, NULL, splash_thread, NULL) == 0;
         int bt = g_jingle ? boot_tune(g_set.tune) : 0;
-        if (bt) { printf("boot tune: %s%s\n", pic_tune_name(bt), g_set.tune == PIC_TUNE_AUTO ? " (auto)" : "");
+        if (bt) { printf("boot tune: %s\n", pic_tune_name(bt));
                   g_jin = pthread_create(&g_th_jingle, NULL, jingle_thread, (void *)(intptr_t)bt) == 0; }
     }
     g_keys = pthread_create(&g_th_keys, NULL, keys_thread, NULL) == 0;

@@ -6,7 +6,7 @@
 #include <string.h>
 
 // ------------------------------------------------------------------ settings and colour tables
-void pic_defaults(pic_set *s) { memset(s, 0, sizeof *s); s->range = 1; s->tune = PIC_TUNE_AUTO; }
+void pic_defaults(pic_set *s) { memset(s, 0, sizeof *s); s->range = 1; s->tune = 2; }   // PINK
 
 static const char *const wb_names[3] = { "warm", "neutral", "cool" };
 const char *pic_wb_name(int wb) { return wb_names[(wb < -1 ? -1 : wb > 1 ? 1 : wb) + 1]; }
@@ -109,7 +109,12 @@ void pic_menu_step(pic_set *s, int row, int dir) {
     else if (row == 1) s->contrast = clampi(s->contrast + dir, -PIC_STEPS, PIC_STEPS);
     else if (row == 2) s->sat = clampi(s->sat + dir, -PIC_STEPS, PIC_STEPS);
     else if (row == 3) s->wb = (s->wb + 1 + dir + 3) % 3 - 1;          // warm, neutral, cool, round
-    else if (row == MENU_TUNE_ROW) s->tune = (s->tune + dir + PIC_TUNE_AUTO + 1) % (PIC_TUNE_AUTO + 1);   // off, 1..N, auto, round
+    else if (row == MENU_TUNE_ROW) {                                  // OFF, PINK, WOO, round (slot 1 is not offered)
+        static const int sel[] = { 0, 2, 3 };
+        int n = (int)(sizeof sel / sizeof sel[0]), i = 0;
+        for (int k = 0; k < n; k++) if (sel[k] == s->tune) i = k;
+        s->tune = sel[(i + dir + n) % n];
+    }
     else if (row == MENU_FPS_ROW) s->fps = !s->fps;
     else if (row == MENU_SBS_ROW) s->sbs = !s->sbs;
     else if (row == MENU_CAM_ROW) s->cam = !s->cam;
@@ -214,14 +219,14 @@ void osd_menu(pic_img *p, const pic_set *s, int row) {
     double u = p->w / 340.0, bw = cols * 6 * u, bh = (lines * 10 + 3) * u;
     double bx = (p->w - bw) / 2, by = p->h * 0.86 - bh;
     dim(p, rnd(bx), rnd(by), rnd(bx + bw), rnd(by + bh));
-    text(p, bx + 6 * u, by + 3 * u, u, "HDMI SETTINGS", 173, 67, 173);      // amber title
+    text(p, bx + 6 * u, by + 3 * u, u, "VIDEO DSP SETTINGS", 173, 67, 173);      // amber title
     for (int r = 0; r < MENU_ROWS; r++) {
         char val[16], line[40];
         if (r == 3) snprintf(val, sizeof val, "%s", pic_wb_name(s->wb));
         else if (r == MENU_TUNE_ROW) snprintf(val, sizeof val, "%s", pic_tune_name(s->tune));
         else if (r == MENU_FPS_ROW) snprintf(val, sizeof val, "%s", s->fps ? "ON" : "OFF");
         else if (r == MENU_SBS_ROW) snprintf(val, sizeof val, "%s", s->sbs ? "ON" : "OFF");
-        else if (r == MENU_CAM_ROW) snprintf(val, sizeof val, "%d", PIC_CAM_FPS(s->cam));
+        else if (r == MENU_CAM_ROW) snprintf(val, sizeof val, "%s", s->cam ? "100" : "AUTO");
         else {
             int v = r == 0 ? s->bright : r == 1 ? s->contrast : s->sat;
             snprintf(val, sizeof val, v ? "%+d" : "0", v);
@@ -313,16 +318,29 @@ void osd_iris(pic_img *p, double f) {
     }
 }
 
-// The waiting screen (hdmiin wait): drawn on an eye picture that is already dark, limited range.
+// The waiting screen (hdmiin wait). OLED care (house rule: no static element that does not flip
+// colours): the whole frame is dim, neutral, rolling scan lines so every pixel cycles, and the
+// text drifts and the title cycles colour. No solid backing anywhere. This OVERWRITES the frame,
+// so the caller draws the menu (if open) after it.
 void osd_wait(pic_img *p, double t) {
-    double u = p->w / 340.0;
-    static const char *const l2 = "PLUG IN A USB CAMERA OR CAPTURE CARD", *const l3 = "UP / DOWN: SETTINGS    BACK X3: EXIT";
+    int w = p->w, h = p->h;
+    for (int j = 0; j < h; j++) {                                   // scan lines, scrolling down ~90 px/s
+        double s = 0.5 + 0.5 * sin((j + t * 90.0) * (M_PI / 8.0));
+        memset(p->y + (size_t)j * p->stride, 18 + (int)(14 * s), (size_t)w);   // dim: Y 18..32
+    }
+    for (int j = 0; j < (h + 1) / 2; j++) memset(p->uv + (size_t)j * p->stride, 128, (size_t)w);  // neutral grey, no tint
+    double u = w / 340.0, u1 = 2 * u;
     char l1[16]; int dots = (int)(t * 2) % 4;
     snprintf(l1, sizeof l1, "NO CAMERA%.*s%*s", dots, "...", 3 - dots, "");     // width fixed: no jitter
-    double u1 = 2 * u;
-    text(p, (p->w - 12 * 6 * u1) / 2, p->h * 0.30, u1, l1, 173, 67, 173);          // amber, as the menu title
-    text(p, (p->w - (double)strlen(l2) * 6 * u) / 2, p->h * 0.44, u, l2, 235, 128, 128);
-    text(p, (p->w - (double)strlen(l3) * 6 * u) / 2, p->h * 0.52, u, l3, 150, 128, 128);
+    static const char *const l2 = "PLUG IN A USB CAMERA OR CAPTURE CARD";
+    static const char *const l3 = "UP / DOWN  SETTINGS";
+    static const char *const l4 = "PRESS BACK 3 TIMES TO EXIT";
+    double dx = 16 * u * cos(t * 0.53), dy = 11 * u * sin(t * 0.71);
+    int U1 = 128 + (int)(70 * cos(t * 0.9)), V1 = 128 + (int)(70 * sin(t * 0.9));
+    text(p, dx + (w - 12 * 6 * u1) / 2, dy + h * 0.26, u1, l1, 205, U1, V1);
+    text(p, dx + (w - (double)strlen(l2) * 6 * u) / 2, dy + h * 0.42, u, l2, 215, 128, 128);
+    text(p, dx + (w - (double)strlen(l3) * 6 * u) / 2, dy + h * 0.52, u, l3, 175, 128, 128);
+    text(p, dx + (w - (double)strlen(l4) * 6 * u) / 2, dy + h * 0.60, u, l4, 175, 128, 128);
 }
 
 // ------------------------------------------------------------------ splash

@@ -37,7 +37,7 @@ mode a device offers. If you try another device, a report with that output is we
 - Corrects the colour range: capture cards send full-range JPEG, the goggles' video plane
   expects BT.601 limited range, so an uncorrected picture is too contrasty and oversaturated.
 - A settings menu on the joystick: brightness, contrast, saturation, white balance
-  (warm / neutral / cool), the boot tune (AUTO, OFF, CHIME, PINK, WOO), and an FPS counter.
+  (warm / neutral / cool), the boot tune (OFF, PINK, WOO), and an FPS counter.
 - When the picture first comes up, the top left shows the input format, resolution, frame rate
   and panel refresh (for example `MJPG 1280X720 100 FPS PANEL 59HZ`) for 4 seconds, then fades.
 - 3D: side-by-side input gives each eye its own half. On by itself for a double-wide input
@@ -238,10 +238,10 @@ closes after a change.
 | Contrast | -10 .. +10 | 4 % |
 | Saturation | -10 .. +10 | 5 % |
 | White balance | warm, neutral, cool | 6 chroma levels |
-| Boot tune | OFF, CHIME, PINK, WOO, AUTO | plays a preview when changed |
+| Boot tune | OFF, PINK, WOO | plays a preview when changed; PINK is the default |
 | FPS counter | OFF, ON | ON keeps the frames per second coming in from the source at the top left |
 | 3D split | OFF, ON | ON: left half of the input to the left eye, right half to the right eye; the player restarts when the menu closes |
-| Camera FPS | 60, 100 | the rate asked of a USB camera (it gives the nearest it has); the player restarts when the menu closes. `-r` in the options file overrides it |
+| Camera FPS | AUTO, 100 | AUTO: show whatever the camera sends; 100: ask the camera for 100 (it gives the nearest it has). The player restarts when the menu closes; `-r` in the options file overrides it |
 
 With no camera or card plugged in, the triple-tap opens a waiting screen ("NO CAMERA") where the
 menu works. Plugging one in starts the picture; 5 minutes with none ends HDMI mode.
@@ -261,31 +261,18 @@ and louder than a plain tone.
 
 | Tune | What |
 |---|---|
-| AUTO (default) | CHIME on the first start after each boot, WOO on every start after that |
-| CHIME | a chiptune Easter egg, about 3.4 s |
-| PINK | the Pink Panther theme's first phrase, to its final note, about 4.6 s |
+| PINK (default) | the Pink Panther theme's first phrase, to its final note, about 4.6 s |
 | WOO | a short "uwu" voice glide, three times back to back, 1.8 s |
 | OFF | silence |
 
-AUTO keeps the Easter egg to once per boot: a marker in RAM (`/tmp/g3_tune_played`) remembers
-it has played, and a reboot clears it. Picking a tune in the menu plays that one every time.
+Picking a tune in the menu plays that one every time. The demoscene is not dead: a single piezo
+buzzer, the kind that only ever goes beep, plays real music when you treat it like the PC
+speakers and home computers of the 1980s did. The tune tables and the player are a few hundred
+lines in `hdmiin.c` (search for `jingle`), and `tools/` has the converters. Put your own songs
+in it and give your apps a voice.
 
-### Why is a classic playing in my goggles?
-
-Yes, you got surprised by a piezo buzzer. Two things about that.
-
-First, it is a great song. If you have only ever heard it as a meme, listen to the whole thing
-at least once, start to finish, and watch the music video. It holds up.
-
-Second, the real point: the demoscene is not dead. A single piezo buzzer, the kind that only
-ever goes beep, can play real music when you treat it like the PC speakers and home computers
-of the 1980s did. Go and look at how this works: the tune tables and the player are a few
-hundred lines in `hdmiin.c` (search for `jingle`), and `tools/` has the converters. Then take
-it, make it better, put better songs in it, and give your own apps a voice. Chiptunes live on
-as long as someone keeps writing them.
-
-Any slot can be replaced by your own notes: `/data/local/tmp/g3/hdmi/tuneN.txt` (N = 1..3;
-`jingle.txt` also counts for tune 1; tune 1 CHIME, 2 PINK, 3 WOO), one `FREQ_HZ MS` pair per line (`0 MS` is a rest, `#`
+Any slot can be replaced by your own notes: `/data/local/tmp/g3/hdmi/tuneN.txt` (N = 2 PINK,
+3 WOO), one `FREQ_HZ MS` pair per line (`0 MS` is a rest, `#`
 starts a comment). `tools/rtttl2jingle.py` makes that file from an RTTTL ringtone: `--up 2`
 moves a tune written around octave 5 into the buzzer's loud band (about 2 to 4 kHz), `--ff
 1.35` plays it fast-forwarded like the built-in ones. `hdmiin jingle [1|2|3|FILE]` plays a
