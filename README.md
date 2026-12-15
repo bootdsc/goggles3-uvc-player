@@ -136,12 +136,14 @@ hdmiin demo  [SECONDS] [opts]   no card needed: a test picture through the displ
 hdmiin grab  N DIR [opts]       save N raw frames to DIR (use a RAM dir), no display
 hdmiin measure [N] [opts]       latency instrumentation (see below)
 hdmiin bench FILE.jpg [N]       decode one frame N times, print the speed
+hdmiin jingle [FILE]            play the start-up tune (or FILE) on the buzzer
+hdmiin timing restore           put the eyes' original display timings back by hand
 ```
 
 Options: `-s WxH` (default 1280x720), `-r fps` (60), `-f mjpg|yuy2`, `-e 0|1|2` eye
 (0 left, 1 right, 2 both: default), `-t N` decode threads (3), `-q N` queue depth (2),
 `-o WxH` force one picture size for every eye (default: each eye's timing), `-S 0` no splash,
-`-R 0` no colour range fix.
+`-R 0` no colour range fix, `-T 0` leave the eyes' timings alone, `-J 0` no jingle.
 
 Exit codes: 0 stopped, 2 usage, 3 no card, 4 format refused, 5 display failed, 6 card gone,
 7 display timing changed.

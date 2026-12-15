@@ -7,6 +7,12 @@ off. Control over the Wi-Fi shell (gshd, port 5556) because the USB port is busy
 Related companion projects (not in this repo): goggles-display (renderer, gshd Wi-Fi shell,
 boot service) and goggles-camera-passthrough (vst_ui.so UI layers, vstctl workmode control).
 
+## Status (2026-12-15 05:35): finished and published
+
+Owner tested with the card: both eyes at the input's timing with the same unscaled picture,
+smooth (60 in, 60 shown), no date/uptime readout, splash and jingle, triple-tap start only,
+5 s reconnect window. README is the user guide; the sections below are history.
+
 ## Status (2026-12-15 00:30)
 
 Bug fixes and the planned menu and splash are written, built and installed on the unit, and

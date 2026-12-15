@@ -1158,7 +1158,7 @@ static void display_stop(int restore) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc < 2) { fprintf(stderr, "usage: hdmiin list | grab N DIR [opts] | play [opts] | demo [SECONDS] [opts] | measure [N] [opts] | flip [N] [opts] | bench FILE.jpg [N] | clock\n"); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: hdmiin list | grab N DIR [opts] | play [opts] | demo [SECONDS] [opts] | measure [N] [opts] | flip [N] [opts] | bench FILE.jpg [N] | jingle [FILE] | timing restore | clock\n"); return 2; }
     const char *cmd = argv[1];
     if (!strcmp(cmd, "bench")) return argc < 3 ? 2 : bench(argv[2], argc > 3 ? atoi(argv[3]) : 60);
     if (!strcmp(cmd, "jingle")) { if (argc > 2) g_jfile = argv[2]; jingle_thread(NULL); return 0; }   // play a tune alone
