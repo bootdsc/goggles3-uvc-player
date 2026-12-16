@@ -8,16 +8,13 @@
 //
 // Files (all in /data/local/tmp/vst, small, kept across reboots):
 //   ctl     "1" = VST on, "0" = VST off. Polled every 300 ms.
-//   prox    "1" / "0" = proximity auto screen-off on / off (stock user setting). Checked
-//           against the UI every 2 s and applied again when the UI has changed it by itself.
+//   prox    "1" / "0" = proximity auto screen-off on / off (stock user setting).
 //   vst_ui.log  log, capped at 256 KB.
 // And one in RAM, so it is always off after a reboot:
 //   /tmp/vst_hide  "1" = hide the UI's own layers without starting the cameras (the same
 //           switch the UI throws for pass-through, VstManager::pushVstStateToEW), so another
 //           program's video plane shows through (HDMI input, goggles-hdmi-in). "0" / missing
 //           = normal. Ignored while pass-through itself is on.
-//   /tmp/prox_hold  an end time (epoch seconds): until then proximity is held off (screens
-//           stay on, "hdmi.sh awake MIN" writes it); after it the prox setting applies again.
 // Button: fast double-tap of BACK (the button next to the joystick), two presses
 // within DTAP_MS: toggles pass-through on/off directly through the UI, from any screen.
 // (Was "hold BACK 2 s" with a UI restart for "on"; the owner found it did nothing once
@@ -45,7 +42,6 @@
 #define PROX DIR "/prox"
 #define LOG DIR "/vst_ui.log"
 #define HIDE "/tmp/vst_hide"
-#define PROX_HOLD "/tmp/prox_hold"
 #define DTAP_MS 450   // max gap between the two BACK presses of a double-tap
 
 typedef void (*set_state_fn)(int);
@@ -75,15 +71,6 @@ static void write_flag(const char *path, int v) {
     FILE *f = fopen(path, "w");
     if (!f) return;
     fputc(v ? '1' : '0', f); fputc('\n', f); fclose(f);
-}
-
-static long read_long(const char *path) {
-    FILE *f = fopen(path, "r");
-    if (!f) return -1;
-    long v = -1;
-    if (fscanf(f, "%ld", &v) != 1) v = -1;
-    fclose(f);
-    return v;
 }
 
 static long now_ms(void) {
@@ -157,7 +144,7 @@ static void *worker(void *arg) {
     void (*vm_push)(void *, int) = (void (*)(void *, int))dlsym(RTLD_DEFAULT, "_ZN10VstManager16pushVstStateToEWEb");
     logf_("hide: getInstance=%p pushVstStateToEW=%p", (void *)vm_get, (void *)vm_push);
 
-    int prox_applied = -1, hide_applied = 0, held = 0, before_hold = -1, tick = 0;
+    int prox_applied = -1, hide_applied = 0;
     for (;;) {
         int want = read_flag(CTL);
         if (want < 0) want = 0;   // no setting: pass-through off (boot default)
@@ -173,31 +160,11 @@ static void *worker(void *arg) {
             hide_applied = hide;
             logf_("UI layers %s", hide ? "hidden (for another video plane)" : "shown");
         }
-        // Proximity: the prox file, or off while a hold runs (at most 24 h ahead, so a clock
-        // jump cannot make it endless). The UI turns proximity back on by itself at times,
-        // so every 2 s the UI's value is compared with the wanted one and set again.
         int p = read_flag(PROX);
-        long end = read_long(PROX_HOLD), now = (long)time(NULL);
-        int hold = end > now && end - now <= 24 * 3600;
-        if (hold != held) {
-            if (hold && prox_get) before_hold = prox_get();
-            logf_("face sensor hold %s", hold ? "on" : "ended");
-            held = hold; prox_applied = -1;
-        }
-        int pw = hold ? 0 : p >= 0 ? p : before_hold;
-        if (prox_set && (pw == 0 || pw == 1)) {
-            if (pw != prox_applied) {
-                prox_set(pw);
-                prox_applied = pw;
-                logf_("set proximity enabled %d (ui reports %d)", pw, prox_get ? prox_get() : -9);
-            } else if (prox_get && ++tick >= 7) {
-                tick = 0;
-                int cur = prox_get();
-                if ((cur == 0 || cur == 1) && cur != pw) {
-                    prox_set(pw);
-                    logf_("proximity was %d (changed by the UI), set %d again", cur, pw);
-                }
-            }
+        if (prox_set && p >= 0 && p != prox_applied) {
+            prox_set(p);
+            prox_applied = p;
+            logf_("set proximity enabled %d (ui reports %d)", p, prox_get ? prox_get() : -9);
         }
         usleep(300 * 1000);
     }

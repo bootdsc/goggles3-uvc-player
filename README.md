@@ -51,7 +51,7 @@ mode a device offers. If you try another device, a report with that output is we
 - Starts only from a triple-tap (or `hdmi.sh on`). If the card leaves the bus (unplugged, or the
   screens sleep when you take the goggles off) and is back within 5 seconds, the picture
   restarts by itself (a short dropout or a loose plug). Gone longer, HDMI mode ends and the
-  stock UI returns; triple-tap again. To stop the screens sleeping, see `hdmi.sh awake`.
+  stock UI returns; triple-tap again.
 - Decodes MJPEG in software (own baseline-JPEG decoder, no library), or converts YUY2.
 - All state and logs stay in RAM. The only write to flash is the picture settings file, and
   only when the menu closes after a change.
@@ -137,7 +137,7 @@ What it installs:
 | `boot/g3btn` | `/data/local/tmp/g3/g3btn` | button daemon: triple-tap BACK = player, double-tap = camera pass-through |
 | `boot/boot.sh`, `boot/boot.d/` | `/data/local/tmp/g3/` | boot service: starts the button daemon after every boot |
 | `boot/g3boot.rc` | `/system/etc/init/g3boot.rc` | the boot hook (by `install.sh`) |
-| `vst/vst_ui.so` | `/data/local/tmp/vst/vst_ui.so` | UI layer, preloaded into the DJI UI: hides its layers for the player, face-sensor hold, pass-through switch |
+| `vst/vst_ui.so` | `/data/local/tmp/vst/vst_ui.so` | UI layer, preloaded into the DJI UI: hides its layers for the player, pass-through switch |
 | `vst/vstctl` | `/data/local/tmp/vst/vstctl` | media-server workmode switch (frees the left eye's video plane) |
 
 `install.sh` is the only step that writes to `/system`: it adds `g3boot.rc` and one
@@ -194,16 +194,11 @@ Control:
 
 ```sh
 sh hdmi.sh on | off | toggle | status
-sh hdmi.sh awake [MIN]      # keep the screens on for MIN minutes (default 30); awake 0 ends it
 ```
 
 `on` sets the USB-C port to host, frees the video plane (media-server workmode 1 → 11),
 hides the UI layers, and runs the player under a supervisor. `off` reverses all of it, and
 logs whether the display state afterwards matches the one before `on`.
-
-`awake` holds the face sensor off so the screens do not sleep (and the card does not drop off
-the bus) while the goggles are not worn. It is a RAM file (`/tmp/prox_hold`), so a reboot
-clears it; it needs the UI layer (`vst_ui.so`) installed by `INSTALL.cmd`.
 
 ### The player directly
 
